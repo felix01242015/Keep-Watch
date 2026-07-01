@@ -26,6 +26,20 @@ class Enemy {
     this.poisonDps = 0;
     this.dead = false;
     this.reachedEnd = false;
+    // Armor is now a secondary, breakable health pool: incoming damage is
+    // absorbed by it first (see takeDamage below) before spilling into hp.
+    this.armorMax = def.armorMax || 0;
+    this.armorHp = this.armorMax;
+    this.armorBroken = false;
+    // Retreating Enemy: once its armor breaks it may flee backward toward
+    // the entrance. `retreatEscaped` reuses the existing `reachedEnd` gate
+    // (so every existing "is this enemy still alive on the field" check
+    // keeps working unchanged) while flagging the *reason* for game.js so
+    // it can skip the life-loss penalty and requeue the enemy instead.
+    this.retreating = false;
+    this.retreatEscaped = false;
+    this.wantsArmorBreakFx = false;
+    this.wantsRetreatAnnounce = false;
     this.hitFlash = 0;
     this.wobble = Math.random() * TAU;
     this.healTimer = def.healInterval ? def.healInterval * (0.4 + Math.random() * 0.4) : 0;
@@ -47,7 +61,9 @@ class Enemy {
   get speed() {
     if (this.freezeTimer > 0) return 0;
     const enrageMult = this.enraged ? this.def.enrageSpeedMult : 1;
-    return this.baseSpeed * (this.slowTimer > 0 ? this.slowFactor : 1) * this.auraMult * enrageMult;
+    // Fleeing enemies are running scared — noticeably faster than their march in.
+    const retreatMult = this.retreating ? 1.35 : 1;
+    return this.baseSpeed * (this.slowTimer > 0 ? this.slowFactor : 1) * this.auraMult * enrageMult * retreatMult;
   }
 
   _applyLaneOffset() {
@@ -57,6 +73,10 @@ class Enemy {
     this.y += Math.sin(perp) * this.laneOffset;
   }
 
+  // Armor is a secondary health bar: damage hits it first and only spills
+  // over into hp once it's exhausted. `armorPierce` (0..1, from Sniper and
+  // similar sources) is the fraction of a hit that skips the armor pool
+  // entirely and goes straight to hp — a literal "piercing" of the plating.
   takeDamage(amount, armorPierce = 0) {
     if (this.shielded) {
       // Revenant-style shield: deflects direct hits entirely (poison DoT
@@ -64,13 +84,41 @@ class Enemy {
       this.hitFlash = 0.08;
       return;
     }
-    const effectiveArmor = this.def.armor ? this.def.armor * (1 - armorPierce) : 0;
-    const effective = effectiveArmor ? Math.max(amount - effectiveArmor, amount * 0.2) : amount;
-    this.hp -= effective;
+    let toHealth = amount;
+    if (this.armorHp > 0) {
+      const bypass = amount * armorPierce;
+      const toArmor = amount - bypass;
+      const absorbed = Math.min(this.armorHp, toArmor);
+      this.armorHp -= absorbed;
+      const overflow = toArmor - absorbed;
+      toHealth = bypass + overflow;
+      if (this.armorHp <= 0) {
+        this.armorHp = 0;
+        if (!this.armorBroken) {
+          this.armorBroken = true;
+          this._onArmorBreak();
+        }
+      }
+    }
+    this.hp -= toHealth;
     this.hitFlash = 0.12;
     if (this.hp <= 0 && !this.dead) {
       this.dead = true;
     }
+  }
+
+  // Fired once, the moment armor hits zero. Retreating Enemies decide here
+  // whether fleeing is even worthwhile: if they're already closer to the
+  // exit than the entrance, bolting backward would take longer than just
+  // finishing the job, so they push on instead.
+  _onArmorBreak() {
+    this.wantsArmorBreakFx = true;
+    if (!this.def.retreats || this.dead || this.reachedEnd) return;
+    const distToEntrance = this.progress;
+    const distToExit = this.pathLength - this.progress;
+    if (distToExit < distToEntrance) return;
+    this.retreating = true;
+    this.wantsRetreatAnnounce = true;
   }
 
   heal(amount) {
@@ -99,6 +147,10 @@ class Enemy {
   update(dt) {
     this.wantsHealPulse = false;
     this.wantsSummon = false;
+    // NOTE: wantsArmorBreakFx / wantsRetreatAnnounce are intentionally NOT
+    // reset here — they're set by takeDamage() during projectile/lightning
+    // resolution, which runs *before* this update() in the tick order.
+    // game.js's per-tick consumer loop clears them once it has read them.
     if (this.dead || this.reachedEnd) return;
     if (this.slowTimer > 0) {
       this.slowTimer -= dt;
@@ -144,15 +196,24 @@ class Enemy {
         this.summonTimer = this.def.summonInterval;
       }
     }
-    this.progress += this.speed * dt;
-    if (this.progress >= this.pathLength) {
-      this.progress = this.pathLength;
-      this.reachedEnd = true;
+    if (this.retreating) {
+      this.progress -= this.speed * dt;
+      if (this.progress <= 0) {
+        this.progress = 0;
+        this.reachedEnd = true;
+        this.retreatEscaped = true;
+      }
+    } else {
+      this.progress += this.speed * dt;
+      if (this.progress >= this.pathLength) {
+        this.progress = this.pathLength;
+        this.reachedEnd = true;
+      }
     }
     const p = pointAtDistance(this.path, this.progress);
     this.x = p.x;
     this.y = p.y;
-    this.angle = p.angle;
+    this.angle = this.retreating ? p.angle + Math.PI : p.angle;
     this._applyLaneOffset();
   }
 }
@@ -180,8 +241,18 @@ class Tower {
     this.shotCount = 0;
   }
 
+  // Base per-level stats, then layered with the player's permanent tertiary
+  // skill-tree bonuses (global damage/range/fire-rate multipliers earned
+  // outside of any single run).
   stats() {
-    return towerStatsAtLevel(this.type, this.level);
+    const s = towerStatsAtLevel(this.type, this.level);
+    const dmgMult = 1 + PROGRESSION.statMult("damageMult");
+    const rangeMult = 1 + PROGRESSION.statMult("rangeMult");
+    const frMult = Math.max(0.4, 1 - PROGRESSION.statMult("fireRateMult"));
+    s.damage *= dmgMult;
+    s.range *= rangeMult;
+    s.fireRate *= frMult;
+    return s;
   }
 
   cycleTargetMode() {
@@ -445,6 +516,40 @@ class PoisonPool {
         if (e.dead || e.reachedEnd) continue;
         if (dist(this.x, this.y, e.x, e.y) <= this.radius) {
           e.applyPoison(this.dps * 0.6, this.poisonDuration);
+        }
+      }
+    }
+  }
+  get dead() {
+    return this.life <= 0;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fire patch — left behind by the Fireball core ability's "Wildfire" skill
+// node. Scorches anyone standing in it, bypassing armor entirely (fire
+// doesn't care about plating).
+// ---------------------------------------------------------------------------
+class FirePatch {
+  constructor(x, y, radius, dps, duration) {
+    this.x = x;
+    this.y = y;
+    this.radius = radius;
+    this.dps = dps;
+    this.life = duration;
+    this.maxLife = duration;
+    this.tickTimer = 0;
+  }
+  update(dt, game) {
+    this.life -= dt;
+    this.tickTimer -= dt;
+    if (this.tickTimer <= 0) {
+      this.tickTimer = 0.25;
+      for (const e of game.enemies) {
+        if (e.dead || e.reachedEnd) continue;
+        if (dist(this.x, this.y, e.x, e.y) <= this.radius) {
+          e.hp -= this.dps * 0.25;
+          if (e.hp <= 0 && !e.dead) e.dead = true;
         }
       }
     }

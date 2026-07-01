@@ -156,5 +156,18 @@ const SFX = (() => {
       tone({ freq: 880, dur: 0.1, type: "triangle", vol: 0.22, delay: 0.1 });
       tone({ freq: 1100, dur: 0.18, type: "triangle", vol: 0.22, delay: 0.2 });
     },
+    fireball() {
+      noise({ dur: 0.22, vol: 0.3, filterFreq: 1400 });
+      tone({ freq: 200, slideTo: 500, dur: 0.28, type: "sawtooth", vol: 0.28 });
+    },
+    levelUp() {
+      tone({ freq: 523, dur: 0.1, type: "triangle", vol: 0.25 });
+      tone({ freq: 659, dur: 0.1, type: "triangle", vol: 0.25, delay: 0.1 });
+      tone({ freq: 784, dur: 0.1, type: "triangle", vol: 0.25, delay: 0.2 });
+      tone({ freq: 1047, dur: 0.22, type: "triangle", vol: 0.28, delay: 0.3 });
+    },
+    retreat() {
+      tone({ freq: 700, slideTo: 300, dur: 0.16, type: "sawtooth", vol: 0.16 });
+    },
   };
 })();

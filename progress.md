@@ -8,7 +8,130 @@ Follow-up prompt 3: make it so upgrading special towers boost their special abil
 
 Follow-up prompt 4: Make it so upgrading towers give them special abilities (only at lvl 5) for exaple alchemist Poisen forming a bubble that staays there briefly. Add more special Bosses. Make the more clean and avoid overlap. Re-Push it to github (:< Also add a feature where you can hover over an enemy to see their stats
 
-## Status: Complete and verified (five passes)
+Follow-up prompt 5: add leveling syystem: Every kill you get XP (permanet stored using localstorage) and theres a skill tree unlocking Powers, make the skill tree as feature-rich, beTIFUL as possible, With 2 Core Abilities (You can Pick ONE when you join the game for the first time): Fireball (allows you to throw an fireball that damages anyone in range with a 40s cooldown), Hardened Vitality: (you get double health). So how it works is it has two types beside the primary ones: Secondary (adds abilities for example Fireball leaves fire) and thirdary which are just stat increases. make the skill tree layout similar to roblox entry point layout. add QoL. And Rework the armor system: Armor is now an secondary health bar, which can be pierced using sniper and stuff. This armor can break obviously. But in exchange for balance make all armored units health 20% less. Also Add the Retreating Enemy which is HEAVILIY armored, however on armor break will try to run away back to the entrance (unless the exit is more near). If they do that, they will return next wave. This. can stack infinitly. Add an Index Which shows every enemy youve ever killed, how many of them you killed, and what they do and their stats. Got it? Dont forget anything!
+
+## Status: Complete and verified (six passes)
+
+## Pass 5 additions (this session)
+
+1. **Permanent player progression** (`js/progression.js`, new file):
+   - `xpNeededForLevel(level)` / `xpForKill(def)` define the XP curve; kills
+     grant XP scaled off an enemy's gold reward.
+   - `Progression` class: tracks `totalXP` (→ level, via `_recompute()`),
+     `skillPoints`/`spentPoints`, `coreAbility`, and a `purchased` Set of
+     skill-node ids — all persisted to `localStorage` so it survives page
+     reloads and new runs forever. Exposes `canPurchase`/`purchase`/
+     `respec()` (full refund, including the core choice)/`hardReset()`
+     (wipes everything), `statMult(stat)` (sums tertiary bonuses of a given
+     kind), and `fireballFlags()`/`vitalityFlags()` (which secondary nodes
+     are currently owned).
+   - `Bestiary` class: a simple per-enemy-type kill counter, also
+     `localStorage`-backed.
+   - `SKILL_NODES`: the full tree data — a root, two core nodes (Fireball /
+     Hardened Vitality), 4 secondary nodes per core (ability modifiers,
+     each with its own prereq chain), and tertiary stat nodes on the two
+     outer "wings" (cheaper towers, more gold, tower dmg/range/fire-rate
+     multipliers, flat lives, etc.), each with an `(x, y)` position for the
+     Entry-Point-style layout.
+2. **Armor reworked as a second HP pool** (`js/data.js` + `Enemy.takeDamage`
+   in `js/entities.js`): every enemy that used to have flat `armor` now has
+   `armorMax` instead. Damage hits `armorHp` first; `armorPierce` (0..1, the
+   Sniper's existing stat) lets a fraction of a hit skip straight to health.
+   When `armorHp` hits 0 the armor **breaks** (`armorBroken = true`, a
+   one-time SFX + `_onArmorBreak()` hook) and all further damage goes
+   straight to hp. To compensate for having an extra pool to burn through,
+   every previously-armored unit (`armored`, `juggernaut`, `revenant`) had
+   its base hp cut by ~20%.
+3. **New Retreating Enemy** (`retreater` in `ENEMY_TYPES`, `unlockWave: 8`):
+   heavily armored (`armorMax: 130`, `retreats: true`). On armor break,
+   `_onArmorBreak()` compares distance-to-entrance vs. distance-to-exit — if
+   the exit is closer it pushes on as normal, otherwise it flips `retreating
+   = true`, reverses its path progress (at a speed multiplier so it's
+   visibly fleeing, with a flipped sprite angle and an orange aura + "↞
+   FLEEING" chevron text), and if it reaches progress 0 it's marked
+   `retreatEscaped = true` instead of a normal leak — no life lost, but
+   `Game.returningRetreaters` is incremented and drained into the *next*
+   wave's spawn queue in `startNextWave()`, so an escaped retreater always
+   comes back (with full fresh armor) and this can stack indefinitely if you
+   keep letting them go.
+4. **Fireball core ability** (`Game.castFireball`, `js/entities.js`
+   `FirePatch` class): click-to-target AoE damage in a radius around the
+   click point, 40s cooldown (reducible via the `Quick Cast` secondary
+   node), cast with `V` or a new topbar ability button (with a live
+   countdown). Secondary nodes layer on: `Wildfire` (leaves a `FirePatch`
+   that ticks damage over time), `Big Blast` (bigger radius), `Shrapnel`
+   (extra splash). `FirePatch` mirrors the existing `PoisonPool` DoT
+   pattern.
+5. **Hardened Vitality core ability**: doubles starting lives outright
+   (applied in `startGame()`), plus 4 secondary nodes wired into
+   `Game._simTick`: `Regeneration` (slowly regens a lost life over time),
+   `Fortress` (reduces every leak's life cost by 1, floored at 1),
+   `Last Stand` (once per run, converts what would be a game-ending leak
+   into a temporary invulnerability window instead), and `Vital Surge`
+   (chance to heal a life on every kill while below max).
+6. **New UI screens** (all in `js/game.js`, canvas-rendered, no DOM):
+   - **Choose Your Power** — shown exactly once, the first time a player
+     ever starts a game (gated in `startGame()` via
+     `if (!PROGRESSION.coreAbility)`, remembering the pending
+     difficulty/map in `this._pendingStart` and resuming automatically once
+     a core is picked). Two big cards (Fireball / Hardened Vitality) with
+     icon, blurb, and bullet list of what each core eventually unlocks.
+   - **Skill Tree** — an Entry-Point-style branching layout: a root node in
+     the center-bottom, two core nodes it splits into, secondary/ability
+     nodes running up the center of whichever core you own, and tertiary
+     stat nodes on the outer left/right wings, connected by glowing lines.
+     Hover any node for a rich tooltip (description + why it's locked, if
+     it is); click to purchase. Live level/points header, a legend
+     explaining the layout, and a **Respec All** button.
+   - **Enemy Index (Bestiary)** — a grid of cards, one per enemy type;
+     killed-at-least-once enemies show name/description/stats/kill count,
+     unencountered ones show a "???" silhouette. Total lifetime kill count
+     up top.
+   - Menu screen gained a compact level/XP progress bar and "Skill Tree" /
+     "Enemy Index" nav buttons; the in-game topbar gained a compact
+     Level/XP readout and (when Fireball is the active core) an ability
+     button with a cooldown readout.
+7. **Rendering**: armor bars (a second thin bar above the hp bar, grey when
+   intact / red-tinted once broken) on any enemy that has one, a distinct
+   pentagon-with-rivets shape + retreat aura/text for the Retreater, fire
+   patches (`_drawFirePatches`), fireball targeting-radius preview while
+   `abilityTargeting` is active, and the enemy hover tooltip extended with
+   armor and retreating status.
+8. **`renderGameToText()`** extended with `abilityTargeting`,
+   `fireballCooldown`, `returningRetreaters`, `lastStandActive`, a full
+   `progression` object (level/xp/points/core/purchased), `bestiary` kill
+   counts, and per-enemy `armorHp`/`armorMax`/`armorBroken`/`retreating`.
+9. **New SFX** (`js/audio.js`): `fireball()`, `levelUp()`, `retreat()`.
+10. **Testing**:
+    - `test_logic.js` extended with ~90 new assertions (312 total, all
+      passing): the armor-pool rework (absorb → break → overflow), the
+      Retreater's flee/return/re-queue behavior (including the
+      exit-is-closer case where it does *not* flee), the full Progression
+      class (XP curve, level-up, purchase/prereq/core-gating, `statMult`,
+      `respec()`), the Bestiary, the Choose-Core gate (including that a
+      pending `startGame()` call resumes automatically), Fireball
+      (radius/cooldown/Wildfire/Big Blast/Quick Cast), and all 4 Hardened
+      Vitality secondaries. Two pre-existing tests (`unshielded revenant
+      takes direct damage`, the old flat-armor-pierce test) had to be
+      rewritten for the new armor-pool model, since a single small hit no
+      longer reaches hp at all once an enemy has spare armor left.
+    - A gotcha hit while writing the new tests: `Progression`/`Bestiary`
+      read/write the *same* mocked `localStorage` as the global
+      `PROGRESSION`/`BESTIARY` singletons, so `new Progression()` in a test
+      is **not** automatically a blank slate — every isolated instance test
+      now explicitly calls `PROGRESSION.hardReset()` (or clears the
+      relevant `localStorage` key) first.
+    - A Playwright smoke pass (temporary script, run then removed) against
+      the game loaded via `file://`, with zero console errors across the
+      whole flow: fresh profile → menu → Start gates into Choose Your Power
+      → pick Fireball → play a wave → hover an enemy tooltip → attempt a
+      fireball cast → open the Skill Tree (branching layout renders
+      correctly) → open the Enemy Index (empty state, then re-checked
+      populated with real kill counts/stats after force-killing 40 grunts,
+      which also correctly triggered a level-up banner) → force-spawned
+      armored/retreater/juggernaut enemies to confirm the new armor bars
+      render, then broke the retreater's armor in-place and confirmed the
+      "Armor broken - fleeing!" banner and retreat visuals fire correctly.
 
 Built "Keep Watch", a single-page HTML5 Canvas + vanilla JS tower defense
 game (no build step, no dependencies). Pushed to its own GitHub repo (named
@@ -436,6 +559,21 @@ game (no build step, no dependencies). Pushed to its own GitHub repo (named
 
 ## Known limitations / ideas for a future pass
 
+- Skill tree respec is all-or-nothing (`Respec All`) — there's no way to
+  refund a single node without resetting the entire build and core choice.
+- The core-ability choice screen has no "are you sure?" confirmation beyond
+  the respec safety net; a misclick still commits immediately (respec-able,
+  but not undo-able in place).
+- Tertiary stat nodes are a flat, non-scaling one-time bonus each — there's
+  no way to invest multiple points into the same stat node for a bigger
+  effect.
+- The Retreating Enemy's "stacks infinitely" design means a player who
+  never finishes one off can accumulate an ever-growing backlog of
+  retreaters in later waves; there's no cap or escalating counter-pressure
+  to force the issue, so extremely passive/defensive strategies could delay
+  them indefinitely (by design, per the request, but worth watching).
+- Bestiary cards show base stats only (from `ENEMY_TYPES`), not
+  wave-scaled current-run stats.
 - Enemy mixes are weighted-random per wave; no per-wave hand-authored
   "scripted" waves (e.g. a themed all-splitter wave) yet.
 - No mobile/touch input handling (mouse-only).

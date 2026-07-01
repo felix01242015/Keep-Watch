@@ -28,6 +28,10 @@ function makeMockCtx() {
   const handler = {
     get(_target, prop) {
       if (prop === "canvas") return { width: 1280, height: 720 };
+      // Real canvases return a TextMetrics object with a numeric width;
+      // the generic proxy-returns-itself fallback below can't satisfy `>`
+      // comparisons (no primitive conversion), which wrapText() relies on.
+      if (prop === "measureText") return () => ({ width: 40 });
       return proxy;
     },
     set() {
@@ -73,12 +77,12 @@ const sandbox = {
   SFX: {
     shoot() {}, milestone() {}, waveStart() {}, death() {}, lifeLost() {}, heal() {},
     upgrade() {}, sell() {}, place() {}, error() {}, setMuted() {}, isMuted() { return false; },
-    gameOver() {}, unlock() {},
+    gameOver() {}, unlock() {}, fireball() {}, levelUp() {}, retreat() {},
   },
 };
 vm.createContext(sandbox);
 
-for (const file of ["js/utils.js", "js/data.js", "js/entities.js", "js/game.js"]) {
+for (const file of ["js/utils.js", "js/progression.js", "js/data.js", "js/entities.js", "js/game.js"]) {
   const code = fs.readFileSync(path.join(__dirname, file), "utf8");
   vm.runInContext(code, sandbox, { filename: file });
 }
@@ -91,7 +95,8 @@ vm.runInContext(
     TOWER_TYPES, TOWER_ORDER, TOWER_HOTKEYS, MAX_LEVEL, towerStatsAtLevel, towerUpgradeCost, towerTotalInvested,
     TOWER_ULTIMATE_NAMES,
     ENEMY_TYPES, SPECIAL_BOSS_ROTATION, generateWave, waveScaling,
-    Enemy, Tower, Projectile, PoisonPool, Game, MAPS, DIFFICULTIES, dist,
+    Enemy, Tower, Projectile, PoisonPool, FirePatch, Game, MAPS, DIFFICULTIES, dist,
+    PROGRESSION, BESTIARY, SKILL_NODES, SKILL_NODES_BY_ID, xpForKill, xpNeededForLevel, Progression, Bestiary,
   });`,
   sandbox
 );
@@ -100,9 +105,15 @@ const {
   TOWER_TYPES, TOWER_ORDER, TOWER_HOTKEYS, MAX_LEVEL, towerStatsAtLevel, towerUpgradeCost, towerTotalInvested,
   TOWER_ULTIMATE_NAMES,
   ENEMY_TYPES, SPECIAL_BOSS_ROTATION, generateWave, waveScaling,
-  Enemy, Tower, Projectile, PoisonPool, Game,
+  Enemy, Tower, Projectile, PoisonPool, FirePatch, Game,
   MAPS, DIFFICULTIES, dist,
+  PROGRESSION, BESTIARY, SKILL_NODES, SKILL_NODES_BY_ID, xpForKill, xpNeededForLevel, Progression, Bestiary,
 } = sandbox;
+
+// Every test below that starts a game needs a core ability chosen first
+// (mirrors the real first-run gate) — default to Fireball; individual
+// sections switch to Vitality and back as needed via respec().
+PROGRESSION.purchase("core_fireball");
 
 // ---------------------------------------------------------------------------
 // Level cap + core stat scaling
@@ -229,9 +240,14 @@ const pathLen = 1000;
   // Fast-forward past the shield-on duration so it flips to vulnerable.
   for (let i = 0; i < 200; i++) r.update(1 / 60);
   ok("revenant eventually drops its shield", r.shielded === false);
-  const hpBeforeHit = r.hp;
+  // Revenant now carries a breakable armorMax pool underneath its shield —
+  // a moderate hit is absorbed by armor first, a big one breaks through.
+  const armorBefore = r.armorHp;
   r.takeDamage(100);
-  ok("unshielded revenant takes direct damage", r.hp < hpBeforeHit);
+  ok("unshielded revenant's armor pool absorbs a moderate hit", r.armorHp < armorBefore);
+  const hpBeforeBreak = r.hp;
+  r.takeDamage(9999);
+  ok("a big enough hit breaks the armor and reaches hp", r.armorHp === 0 && r.hp < hpBeforeBreak);
 }
 
 {
@@ -246,16 +262,31 @@ const pathLen = 1000;
 }
 
 {
-  // Armor pierce reduces effective armor mitigation.
-  const armored = new Enemy("armored", 1, 1, 1, 1, straightPath, pathLen); // armor: 6
+  // Armor is now a secondary, breakable HP pool: damage hits it first and
+  // only spills into hp once it's exhausted. armorPierce (0..1) is the
+  // fraction of a hit that skips the pool entirely and goes straight to hp.
+  const armored = new Enemy("armored", 1, 1, 1, 1, straightPath, pathLen);
+  ok("armored enemy starts with a full armor pool matching armorMax (55)", armored.armorHp === armored.armorMax && armored.armorMax === 55);
   const hpBefore = armored.hp;
-  armored.takeDamage(20, 0); // no pierce: effective = max(20-6, 20*0.2) = 14
-  const dmgNoPierce = hpBefore - armored.hp;
-  const armored2 = new Enemy("armored", 1, 1, 1, 1, straightPath, pathLen);
-  const hpBefore2 = armored2.hp;
-  armored2.takeDamage(20, 0.72); // pierced armor = 6*0.28=1.68; effective = max(20-1.68,4)=18.32
-  const dmgWithPierce = hpBefore2 - armored2.hp;
-  ok("armor pierce increases effective damage vs armored enemies", dmgWithPierce > dmgNoPierce);
+  armored.takeDamage(20, 0);
+  ok("hp untouched while armor absorbs the full hit", armored.hp === hpBefore);
+  ok("armor pool drained by the hit amount", approx(armored.armorHp, 55 - 20));
+
+  const pierced = new Enemy("armored", 1, 1, 1, 1, straightPath, pathLen);
+  const hpBeforePierce = pierced.hp;
+  pierced.takeDamage(20, 0.5); // half the hit (10) bypasses armor straight to hp
+  ok("armor pierce lets part of the hit bypass the pool", pierced.hp < hpBeforePierce);
+  ok("pierced portion matches 0.5 * 20 = 10 to hp", approx(hpBeforePierce - pierced.hp, 10));
+  ok("remaining (non-pierced) portion still hit the armor pool", approx(pierced.armorHp, 55 - 10));
+
+  const broken = new Enemy("armored", 1, 1, 1, 1, straightPath, pathLen);
+  const hpBeforeBreak = broken.hp;
+  ok("armor starts unbroken", broken.armorBroken === false);
+  broken.takeDamage(1000, 0);
+  ok("a big hit breaks the armor and overflow damage spills into hp", broken.armorHp === 0 && broken.armorBroken === true && broken.hp < hpBeforeBreak);
+
+  ok("juggernaut hp reduced ~20% and carries heavy armorMax", ENEMY_TYPES.juggernaut.hp === 336 && ENEMY_TYPES.juggernaut.armorMax === 160);
+  ok("revenant hp reduced ~20% and carries an armorMax pool", ENEMY_TYPES.revenant.hp === 1360 && ENEMY_TYPES.revenant.armorMax === 120);
 }
 
 {
@@ -477,6 +508,305 @@ ok("wave 60 cycles back to warlord (5-boss rotation)", typesInWave(60).includes(
   game._simTick(1 / 60);
   ok("reaper heals when a nearby enemy dies", reaper.hp > hpBefore);
 }
+// ---------------------------------------------------------------------------
+// Retreating Enemy: heavily armored, flees to the entrance on armor break
+// (unless already closer to the exit), and returns next wave if it escapes.
+// ---------------------------------------------------------------------------
+{
+  ok("retreater is heavily armored and flagged to retreat", ENEMY_TYPES.retreater.armorMax === 130 && ENEMY_TYPES.retreater.retreats === true);
+
+  // Near the start of the path (closer to the entrance) — should flee.
+  // (140 dmg vs a 130 armorMax pool breaks the armor with only a little
+  // overflow into hp — enough to break it without also killing the enemy.)
+  const early = new Enemy("retreater", 1, 1, 1, 1, straightPath, pathLen, 100);
+  ok("retreater not retreating before its armor breaks", early.retreating === false);
+  early.takeDamage(140, 0);
+  ok("armor breaks after a big hit", early.armorBroken === true);
+  ok("the retreater survives the armor-breaking hit", early.dead === false);
+  ok("retreater near the entrance flees backward", early.retreating === true);
+  const progressBefore = early.progress;
+  early.update(1 / 60);
+  ok("fleeing retreater's progress decreases (moving backward)", early.progress < progressBefore);
+  ok("fleeing retreater faces backward (angle flipped)", approx(Math.abs(early.angle), Math.PI, 1e-3));
+
+  // Force it all the way back to the entrance.
+  for (let i = 0; i < 600 && !early.reachedEnd; i++) early.update(1 / 10);
+  ok("retreater reaching progress 0 sets reachedEnd", early.reachedEnd === true);
+  ok("...and is tagged as a retreat-escape, not a normal leak", early.retreatEscaped === true);
+
+  // Near the end of the path (closer to the exit) — should NOT retreat.
+  const late = new Enemy("retreater", 1, 1, 1, 1, straightPath, pathLen, pathLen - 50);
+  late.takeDamage(140, 0);
+  ok("retreater already close to the exit pushes on instead of fleeing", late.retreating === false && late.reachedEnd === false);
+}
+{
+  // End-to-end via Game._simTick: an escaping retreater costs no lives, is
+  // queued into `returningRetreaters`, and startNextWave() requeues it.
+  const game = new Game(makeMockCanvas());
+  game.startGame("normal", "winding");
+  const livesBefore = game.lives;
+  const fleeing = new Enemy("retreater", 1, 1, 1, 1, game.path, game.pathLength, 0);
+  fleeing.retreating = true;
+  fleeing.progress = 0;
+  fleeing.reachedEnd = true;
+  fleeing.retreatEscaped = true;
+  game.enemies = [fleeing];
+  game._simTick(1 / 60);
+  ok("an escaped retreater costs no lives", game.lives === livesBefore);
+  ok("Game tallies the escape into returningRetreaters", game.returningRetreaters === 1);
+  ok("the escaped enemy is removed from the active list", game.enemies.length === 0);
+
+  game.waveActive = false;
+  game.wave = 1;
+  game.upcomingWave = generateWave(2);
+  game.startNextWave();
+  ok("startNextWave() requeues the returned retreater", game.spawnQueue.some((s) => s.type === "retreater"));
+  ok("returningRetreaters resets after being drained into the queue", game.returningRetreaters === 0);
+}
+
+// ---------------------------------------------------------------------------
+// Player progression: XP curve, leveling, skill tree purchases, respec
+// ---------------------------------------------------------------------------
+{
+  PROGRESSION.hardReset(); // Progression reads/writes shared localStorage — wipe it for a truly clean instance.
+  const p = new Progression();
+  ok("fresh progression starts at level 1 with 0 XP", p.level === 1 && p.totalXP === 0);
+  ok("fresh progression has no core ability chosen", p.coreAbility === null);
+  const needed = xpNeededForLevel(1);
+  const res = p.addXP(needed);
+  ok("gaining exactly the level-1 threshold levels up once", res.leveledUp === true && res.level === 2 && p.level === 2);
+  ok("totalSkillPoints tracks level-1 (one point earned)", p.totalSkillPoints === 1 && p.availablePoints === 1);
+}
+{
+  PROGRESSION.hardReset();
+  const p = new Progression();
+  ok("cannot purchase a secondary before choosing its core", p.canPurchase("fb_wildfire") === false);
+  p.purchase("core_fireball");
+  ok("core ability is now fireball", p.coreAbility === "fireball");
+  ok("choosing a core costs no skill points", p.spentPoints === 0);
+  ok("the other core is no longer purchasable", p.canPurchase("core_vitality") === false);
+  // Grant enough XP for several skill points.
+  let xp = 0;
+  for (let lvl = 1; lvl <= 6; lvl++) xp += xpNeededForLevel(lvl);
+  p.addXP(xp);
+  ok("6 levels of XP grants 6 skill points", p.totalSkillPoints === 6);
+  ok("fb_shrapnel is locked until its prereq (fb_wildfire) is owned", p.canPurchase("fb_shrapnel") === false);
+  ok("purchasing fb_wildfire succeeds", p.purchase("fb_wildfire") === true);
+  ok("fb_shrapnel now purchasable now that its prereq is owned", p.canPurchase("fb_shrapnel") === true);
+  ok("purchasing fb_shrapnel succeeds and spends 2 points", p.purchase("fb_shrapnel") === true && p.spentPoints === 3);
+  ok("fireballFlags reflects owned nodes", p.fireballFlags().leavesFire === true && p.fireballFlags().shrapnel === true && p.fireballFlags().bigBlast === false);
+  ok("vitalityFlags are all false on the fireball path", Object.values(p.vitalityFlags()).every((v) => v === false));
+
+  p.purchase("eco1");
+  ok("tertiary stat node grants its statMult", approx(p.statMult("goldMult"), 0.10));
+  ok("un-owned tertiary stat contributes 0", approx(p.statMult("rangeMult"), 0));
+
+  p.respec();
+  ok("respec clears the core ability", p.coreAbility === null);
+  ok("respec refunds every spent point", p.spentPoints === 0 && p.availablePoints === p.totalSkillPoints);
+  ok("respec'd secondary nodes are no longer owned", p.isOwned("fb_wildfire") === false);
+}
+{
+  // vitalityFlags()/fireballFlags() are mutually exclusive per core choice.
+  PROGRESSION.hardReset();
+  const p = new Progression();
+  p.purchase("core_vitality");
+  let xp = 0;
+  for (let lvl = 1; lvl <= 8; lvl++) xp += xpNeededForLevel(lvl);
+  p.addXP(xp);
+  p.purchase("vt_regen");
+  p.purchase("vt_fortress");
+  ok("vitalityFlags reflects owned nodes", p.vitalityFlags().regen === true && p.vitalityFlags().fortress === true && p.vitalityFlags().lastStand === false);
+  ok("fireballFlags are all false on the vitality path", Object.values(p.fireballFlags()).every((v) => v === false));
+}
+
+// ---------------------------------------------------------------------------
+// Bestiary: permanent per-type kill counts
+// ---------------------------------------------------------------------------
+{
+  sandbox.localStorage.setItem("td_bestiary", "{}"); // isolate from kills recorded by other tests sharing localStorage
+  const b = new Bestiary();
+  ok("bestiary starts with no recorded kills", b.getCount("grunt") === 0);
+  b.recordKill("grunt");
+  b.recordKill("grunt");
+  b.recordKill("armored");
+  ok("bestiary tallies kills per enemy type", b.getCount("grunt") === 2 && b.getCount("armored") === 1);
+}
+{
+  // End-to-end: killing an enemy through Game._simTick awards XP, records
+  // the kill in the bestiary, and (on level-up) raises a banner.
+  PROGRESSION.respec();
+  PROGRESSION.purchase("core_fireball");
+  const beforeXP = PROGRESSION.totalXP;
+  const beforeKills = BESTIARY.getCount("grunt");
+  const game = new Game(makeMockCanvas());
+  game.startGame("normal", "winding");
+  const victim = new Enemy("grunt", 1, 1, 1, 1, game.path, game.pathLength);
+  victim.hp = 0;
+  victim.dead = true;
+  game.enemies = [victim];
+  game._simTick(1 / 60);
+  ok("killing an enemy awards XP via PROGRESSION", PROGRESSION.totalXP > beforeXP);
+  ok("killing an enemy records it in the bestiary", BESTIARY.getCount("grunt") === beforeKills + 1);
+}
+
+// ---------------------------------------------------------------------------
+// Choose-Core gating: the very first game start must go through the
+// permanent core-ability choice before actually starting.
+// ---------------------------------------------------------------------------
+{
+  PROGRESSION.hardReset();
+  const game = new Game(makeMockCanvas());
+  game.startGame("normal", "winding");
+  ok("starting a game with no core ability chosen opens the chooseCore screen", game.state === "chooseCore");
+  ok("the requested start is remembered for after the choice", game._pendingStart && game._pendingStart.difficulty === "normal");
+  game.render(); // populates game.buttons.core_vitality with its on-screen rect
+  const vBtn = game.buttons.core_vitality;
+  game._handleChooseCoreClick(vBtn.x + 5, vBtn.y + 5);
+  ok("choosing a core commits it permanently", PROGRESSION.coreAbility === "vitality");
+  ok("the pending game then actually starts", game.state === "playing");
+  ok("Hardened Vitality doubles starting lives", game.lives === DIFFICULTIES.normal.startLives * 2);
+}
+{
+  PROGRESSION.respec();
+  PROGRESSION.purchase("core_vitality");
+  let xp = 0;
+  for (let lvl = 1; lvl <= 12; lvl++) xp += xpNeededForLevel(lvl);
+  PROGRESSION.addXP(xp);
+  PROGRESSION.purchase("cmb1");
+  PROGRESSION.purchase("cmb2");
+  PROGRESSION.purchase("cmb3");
+  PROGRESSION.purchase("cmb4"); // Iron Will: +3 flat starting lives
+  const game = new Game(makeMockCanvas());
+  game.startGame("normal", "winding");
+  ok("Vitality doubling + Iron Will flat bonus both apply to starting lives", game.lives === DIFFICULTIES.normal.startLives * 2 + 3);
+  const towerDmgBase = towerStatsAtLevel("archer", 1).damage;
+  const tower = new Tower("archer", 100, 100);
+  ok("Sharpshooter's global damage bonus is reflected in Tower.stats()", tower.stats().damage > towerDmgBase);
+}
+
+// ---------------------------------------------------------------------------
+// Fireball core ability: damage-in-radius, cooldown, and secondary effects
+// ---------------------------------------------------------------------------
+{
+  PROGRESSION.respec();
+  PROGRESSION.purchase("core_fireball");
+  const game = new Game(makeMockCanvas());
+  game.startGame("normal", "winding");
+  const inRange = Object.assign(new Enemy("grunt", 1, 1, 1, 1, straightPath, pathLen), { x: 110, y: 100, hp: 1e6, maxHp: 1e6 });
+  const outOfRange = Object.assign(new Enemy("grunt", 1, 1, 1, 1, straightPath, pathLen), { x: 500, y: 100, hp: 1e6, maxHp: 1e6 });
+  game.enemies = [inRange, outOfRange];
+  const cast = game.castFireball(100, 100);
+  ok("fireball cast succeeds off cooldown", cast === true);
+  ok("fireball damages enemies within its blast radius", inRange.hp < 1e6);
+  ok("fireball does not reach enemies far outside the blast", outOfRange.hp === 1e6);
+  ok("casting starts the 40s cooldown", game.fireballCooldown > 30);
+  ok("cannot cast again while on cooldown", game.castFireball(100, 100) === false);
+}
+{
+  PROGRESSION.respec();
+  PROGRESSION.purchase("core_fireball");
+  let xp = 0;
+  for (let lvl = 1; lvl <= 4; lvl++) xp += xpNeededForLevel(lvl);
+  PROGRESSION.addXP(xp);
+  PROGRESSION.purchase("fb_wildfire");
+  PROGRESSION.purchase("fb_bigblast");
+  const game = new Game(makeMockCanvas());
+  game.startGame("normal", "winding");
+  game.castFireball(100, 100);
+  ok("Wildfire leaves a lingering FirePatch behind", game.firePatches.length === 1);
+  const patchVictim = Object.assign(new Enemy("grunt", 1, 1, 1, 1, straightPath, pathLen), { x: 100, y: 100, hp: 1e6, maxHp: 1e6 });
+  game.enemies = [patchVictim];
+  for (let i = 0; i < 30; i++) game.firePatches.forEach((fp) => fp.update(1 / 60, game));
+  ok("the fire patch damages anyone standing in it over time", patchVictim.hp < 1e6);
+  ok("Quick Cast is not owned so cooldown stays at the full 40s", approx(game.fireballBaseCooldown(), 40));
+  PROGRESSION.purchase("fb_quickcast");
+  ok("Quick Cast reduces the base cooldown to 32s", approx(game.fireballBaseCooldown(), 32));
+}
+
+// ---------------------------------------------------------------------------
+// Hardened Vitality secondaries: regen, fortress, last stand, vital surge
+// ---------------------------------------------------------------------------
+{
+  PROGRESSION.respec();
+  PROGRESSION.purchase("core_vitality");
+  let xp = 0;
+  for (let lvl = 1; lvl <= 6; lvl++) xp += xpNeededForLevel(lvl);
+  PROGRESSION.addXP(xp);
+  PROGRESSION.purchase("vt_regen");
+  const game = new Game(makeMockCanvas());
+  game.startGame("normal", "winding");
+  game.nextWaveTimer = 9999; // isolate this test from auto wave-start/spawns
+  game.lives = game.startLives - 3;
+  const before = game.lives;
+  for (let i = 0; i < 46; i++) game._simTick(1); // 46 simulated seconds
+  ok("Regeneration restores 1 life after 45s below max", game.lives === before + 1);
+}
+{
+  PROGRESSION.respec();
+  PROGRESSION.purchase("core_vitality");
+  let xp = 0;
+  for (let lvl = 1; lvl <= 6; lvl++) xp += xpNeededForLevel(lvl);
+  PROGRESSION.addXP(xp);
+  PROGRESSION.purchase("vt_fortress");
+  const game = new Game(makeMockCanvas());
+  game.startGame("normal", "winding");
+  game.nextWaveTimer = 9999;
+  game.lives = 10;
+  const leaker = new Enemy("tank", 1, 1, 1, 1, game.path, game.pathLength); // lifeCost 2, so the -1 reduction is actually visible
+  leaker.reachedEnd = true;
+  game.enemies = [leaker];
+  game._simTick(1 / 60);
+  ok("Fortress reduces the life cost of a leak by 1", game.lives === 10 - Math.max(1, ENEMY_TYPES.tank.lifeCost - 1));
+}
+{
+  PROGRESSION.respec();
+  PROGRESSION.purchase("core_vitality");
+  let xp = 0;
+  for (let lvl = 1; lvl <= 8; lvl++) xp += xpNeededForLevel(lvl);
+  PROGRESSION.addXP(xp);
+  PROGRESSION.purchase("vt_regen");
+  PROGRESSION.purchase("vt_laststand");
+  const game = new Game(makeMockCanvas());
+  game.startGame("normal", "winding");
+  game.lives = 1;
+  const leaker = new Enemy("grunt", 1, 1, 1, 1, game.path, game.pathLength);
+  leaker.reachedEnd = true;
+  game.enemies = [leaker];
+  game._simTick(1 / 60);
+  ok("Last Stand triggers instead of losing the final life", game.lives >= 1 && game.state !== "gameover");
+  ok("Last Stand's invulnerability window is now active", game.lastStandActive === true);
+  ok("Last Stand can only be used once per run", game.lastStandUsedThisRun === true);
+}
+{
+  PROGRESSION.respec();
+  PROGRESSION.purchase("core_vitality");
+  let xp = 0;
+  for (let lvl = 1; lvl <= 8; lvl++) xp += xpNeededForLevel(lvl);
+  PROGRESSION.addXP(xp);
+  PROGRESSION.purchase("vt_fortress");
+  PROGRESSION.purchase("vt_surge");
+  const game = new Game(makeMockCanvas());
+  game.startGame("normal", "winding");
+  game.lives = game.startLives - 2;
+  const before = game.lives;
+  const originalRandom = Math.random;
+  try {
+    Math.random = () => 0; // guarantee the 8% Vital Surge proc
+    const victim = new Enemy("grunt", 1, 1, 1, 1, game.path, game.pathLength);
+    victim.hp = 0;
+    victim.dead = true;
+    game.enemies = [victim];
+    game._simTick(1 / 60);
+  } finally {
+    Math.random = originalRandom;
+  }
+  ok("Vital Surge restores a life on a guaranteed proc", game.lives === before + 1);
+}
+// Leave PROGRESSION on a known-good state (Fireball) for anything that runs after this file finishes.
+PROGRESSION.respec();
+PROGRESSION.purchase("core_fireball");
+
 {
   // Render smoke test: a maxed tower, a special boss, an active poison pool,
   // and a hovered enemy tooltip should all draw without throwing.

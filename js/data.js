@@ -282,9 +282,15 @@ const ENEMY_TYPES = {
     unlockWave: 6, desc: "Swift and airborne.",
   },
   armored: {
-    key: "armored", name: "Armored", hp: 130, speed: 46, reward: 16, radius: 16,
+    key: "armored", name: "Armored", hp: 104, speed: 46, reward: 16, radius: 16,
     color: "#94a3b8", dark: "#1e293b", lifeCost: 2, shape: "hex", weight: 1.2,
-    unlockWave: 3, armor: 6, desc: "Shrugs off flat damage.",
+    unlockWave: 3, armorMax: 55, desc: "Carries a breakable armor plating (health reduced 20% to compensate).",
+  },
+  retreater: {
+    key: "retreater", name: "Retreater", hp: 120, speed: 42, reward: 24, radius: 17,
+    color: "#64748b", dark: "#0f172a", lifeCost: 2, shape: "retreater", weight: 0.9,
+    unlockWave: 8, armorMax: 130, retreats: true,
+    desc: "Heavily armored. Once its armor breaks it flees back toward the entrance — if it escapes, it returns (fresh) next wave.",
   },
   splitter: {
     key: "splitter", name: "Splitter", hp: 70, speed: 56, reward: 10, radius: 16,
@@ -303,9 +309,9 @@ const ENEMY_TYPES = {
     desc: "Mends nearby allies — kill it first.",
   },
   juggernaut: {
-    key: "juggernaut", name: "Juggernaut", hp: 420, speed: 28, reward: 45, radius: 24,
+    key: "juggernaut", name: "Juggernaut", hp: 336, speed: 28, reward: 45, radius: 24,
     color: "#7c2d12", dark: "#292524", lifeCost: 3, shape: "juggernaut", weight: 0.6,
-    unlockWave: 9, armor: 4, desc: "A slow, armored siege wall.",
+    unlockWave: 9, armorMax: 160, desc: "A slow siege wall with heavy breakable armor plating.",
   },
   boss: {
     key: "boss", name: "Boss", hp: 950, speed: 38, reward: 130, radius: 27,
@@ -327,10 +333,10 @@ const ENEMY_TYPES = {
     desc: "Enrages and surges forward when badly hurt.",
   },
   revenant: {
-    key: "revenant", name: "Revenant", hp: 1700, speed: 36, reward: 240, radius: 29,
+    key: "revenant", name: "Revenant", hp: 1360, speed: 36, reward: 240, radius: 29,
     color: "#8b5cf6", dark: "#2e1065", lifeCost: 6, shape: "revenant", weight: 0,
-    unlockWave: 10, isSpecialBoss: true, armor: 3, shieldOnDuration: 1.6, shieldOffDuration: 2.6,
-    desc: "Phases in and out of an invulnerable shield.",
+    unlockWave: 10, isSpecialBoss: true, armorMax: 120, shieldOnDuration: 1.6, shieldOffDuration: 2.6,
+    desc: "Phases in and out of an invulnerable shield, with breakable armor underneath.",
   },
   swarmcaller: {
     key: "swarmcaller", name: "Swarmcaller", hp: 1600, speed: 32, reward: 240, radius: 29,
@@ -370,7 +376,7 @@ function generateWave(waveNum) {
   const entries = [];
   const { hpMult, speedMult, rewardMult } = waveScaling(waveNum);
 
-  const spawnable = ["grunt", "runner", "tank", "flyer", "armored", "splitter", "healer", "juggernaut"];
+  const spawnable = ["grunt", "runner", "tank", "flyer", "armored", "splitter", "healer", "juggernaut", "retreater"];
   const available = spawnable.map((k) => ENEMY_TYPES[k]).filter((def) => waveNum >= def.unlockWave);
 
   const count = Math.min(8 + Math.floor(waveNum * 1.7), 42);

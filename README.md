@@ -16,7 +16,10 @@ with any static file server for the best experience, e.g. `python3 -m
 http.server` from inside this folder, then visit `http://localhost:8000`).
 
 1. On the title screen, pick a **battlefield** (map) and a **difficulty**,
-   then click **Start Defense**.
+   then click **Start Defense**. The very first time you do this you'll be
+   asked to permanently **Choose Your Power** — Fireball or Hardened
+   Vitality (see **Progression** below). This choice can always be changed
+   later via **Respec** in the Skill Tree.
 2. Select a tower from the shop on the right (or press its hotkey), then
    click the battlefield to place it. Hold **Shift** while clicking to place
    several of the same tower in a row without reselecting it. Towers can't
@@ -31,14 +34,20 @@ http.server` from inside this folder, then visit `http://localhost:8000`).
    signature ability, and hitting level 5 unlocks a unique **ultimate
    ability** found on no other level), or sell it (`X`) for a partial refund.
 5. Hover the mouse over any enemy on the field to see a tooltip with its HP,
-   speed, armor, reward, and active status effects (poisoned, slowed,
-   frozen, shielded, enraged, hastened).
+   speed, armor (now shown as its own breakable bar once an enemy has one),
+   reward, and active status effects (poisoned, slowed, frozen, shielded,
+   enraged, hastened, retreating).
 6. Survive as many waves as you can. Every 10th wave (10, 20, 30…) a
    **special boss** shows up with a unique mechanic — watch for the red
    warning banner and plan around it. Watch your lives counter too — it
    pulses red when you're down to your last few. Losing all your lives ends
    the run — your best score is saved locally, and your last-chosen map,
    difficulty, and mute setting are remembered for next time.
+7. Every kill earns permanent **XP** — level up to earn skill points and
+   spend them in the **Skill Tree** (menu button) for lasting account-wide
+   power. Cast your core ability with `V` or the topbar button once you've
+   picked Fireball. Check the **Enemy Index** (menu button) any time to see
+   every enemy you've ever killed, how many, and what makes them tick.
 
 ### Controls
 
@@ -55,6 +64,72 @@ http.server` from inside this folder, then visit `http://localhost:8000`).
 | Game speed (1x / 2x / 3x) | `1` `2` `3` or the speed button |
 | Toggle fullscreen | `F` (`Esc` to exit) |
 | Mute / unmute | Speaker button (remembered next time you play) |
+| Cast core ability (Fireball) | `V` or the topbar ability button, then click a spot on the field |
+
+## Progression: XP, Leveling & the Skill Tree
+
+Every enemy you kill grants **XP**, permanently saved via `localStorage` —
+it carries over between runs and even between browser sessions. Leveling up
+grants a **skill point** to spend in the **Skill Tree**, opened from the main
+menu or mid-run.
+
+- **Choose Your Power (once, permanently)** — the very first time you start
+  a game you pick one of two **Core Abilities**:
+  - **🔥 Fireball** — throw a fireball that damages every enemy caught in
+    its blast radius, on a 40-second cooldown (cast with `V` or the topbar
+    button, then click the field).
+  - **❤️ Hardened Vitality** — permanently doubles your starting lives, no
+    cooldown, always on.
+  You can always change your mind later via **Respec All** in the Skill
+  Tree, which fully refunds every spent point (and your core choice) so you
+  can rebuild from scratch.
+- **A Roblox-Entry-Point-style tree layout** — a root **Awakening** node
+  branches into your two possible cores; whichever one you own lights up and
+  connects to two more branch types:
+  - **Secondary nodes** (center branch) — add new behavior to your core
+    ability. Fireball can pick up **Wildfire** (leaves a burning patch of
+    ground), **Big Blast** (bigger radius), **Shrapnel** (bonus splash), and
+    **Quick Cast** (shorter cooldown). Hardened Vitality can pick up
+    **Regeneration** (slowly heals lost lives over time), **Fortress**
+    (reduces the life cost of every leak), **Last Stand** (once per run,
+    survive a killing blow instead of losing), and **Vital Surge** (chance
+    to heal a life on every kill).
+  - **Tertiary nodes** (left/right wings) — pure stat boosts that apply no
+    matter which core you picked: cheaper towers, more starting/early gold,
+    tower damage/range/fire-rate multipliers, flat bonus starting lives, and
+    more.
+- **Quality-of-life** — hover any node for a tooltip explaining exactly what
+  it does and why it's locked (if it is), a live points-available/spent
+  counter, and glowing connector lines that show your build's shape at a
+  glance.
+
+## Armor Rework & the Retreating Enemy
+
+Armor is no longer flat damage reduction — it's a **second, breakable health
+bar** rendered above an enemy's normal HP bar. Damage hits the armor pool
+first; sniper shots (and other armor-piercing sources) punch a percentage of
+their damage straight through to health underneath. Once the armor pool hits
+zero it **breaks** (with its own sound cue and a screen callout), and the
+enemy takes full damage from then on. To keep this balanced, every
+previously-armored unit's health was reduced by ~20% to compensate for
+having a separate pool to chew through first.
+
+The **Retreating Enemy** is a new, heavily-armored unit: once its armor
+breaks, it turns tail and flees back toward the entrance — unless it's
+already closer to the exit, in which case it grits its teeth and pushes on
+instead. If it successfully escapes off the start of the path, it costs you
+no lives, but it comes back (with fresh armor) as an extra spawn in your
+*next* wave — and this can stack indefinitely if you keep letting them
+escape, so eventually you have to finish them off for good.
+
+## Enemy Index (Bestiary)
+
+Opened from the main menu, the Enemy Index remembers **every enemy type
+you've ever killed**, across every run, forever (`localStorage`-backed).
+Each card shows the enemy's name, a short description of what it does, its
+base stats, and your all-time kill count for it — enemies you haven't
+encountered yet are shown as a "???" silhouette to preserve a little
+discovery.
 
 ## Features
 
@@ -113,12 +188,14 @@ http.server` from inside this folder, then visit `http://localhost:8000`).
   (highest hp), or **Weakest** (lowest hp), from the sidebar or with `C`.
   Lets you fine-tune your defense, e.g. Alchemists on "Strong" to poison
   tanks while Snipers finish off weakened stragglers.
-- **10 regular enemy types** — Grunts, fast Runners, tanky Tanks, airborne
-  Flyers, armored units that shrug off flat damage (countered by poison
-  or a high-level Sniper's armor pierce), Splitters that divide into
-  Splitlings on death, Healers that mend nearby allies (kill them first!),
-  hulking Juggernauts, and heavyweight Bosses (every 5th wave) — with stats
-  that scale as waves progress.
+- **11 regular enemy types** — Grunts, fast Runners, tanky Tanks, airborne
+  Flyers, armored units with a breakable armor bar (countered by poison or a
+  high-level Sniper's armor pierce), Splitters that divide into Splitlings
+  on death, Healers that mend nearby allies (kill them first!), hulking
+  Juggernauts, heavyweight Bosses (every 5th wave), and the heavily-armored
+  **Retreater**, which flees back toward the entrance once its armor breaks
+  and returns (stacking) next wave if it escapes — with stats that scale as
+  waves progress.
 - **5 special bosses, one every 10th wave** — a red warning banner announces
   which one is coming, and they rotate in order:
   - **Warlord** — projects a speed-boosting aura that empowers every enemy
@@ -164,10 +241,11 @@ tower-defense/
 ├── index.html        Entry point, canvas + script includes
 ├── style.css          Page chrome and canvas centering
 └── js/
-    ├── utils.js       Math/geometry helpers (path following, collisions)
-    ├── audio.js       Procedural WebAudio sound effects
+    ├── utils.js        Math/geometry helpers (path following, collisions)
+    ├── audio.js        Procedural WebAudio sound effects
+    ├── progression.js  XP/leveling, skill tree data + Progression class, Bestiary class
     ├── data.js         Tower/enemy definitions, maps, wave generator
-    ├── entities.js     Enemy, Tower, Projectile, Lightning, Particle classes
+    ├── entities.js     Enemy, Tower, Projectile, Lightning, Particle, FirePatch classes
     ├── game.js         Game state machine, update loop, rendering, UI, input
     └── main.js         Bootstrap: canvas sizing, animation loop
 ```
@@ -180,8 +258,10 @@ mocked canvas/localStorage) into a `vm` sandbox and asserts on both the pure
 data/logic layer (level scaling, special-ability curves, wave generation,
 boss mechanics) and the higher-level simulation (level-5 ultimate abilities,
 special-boss summon/lifedrain mechanics, poison pools, lane-offset
-separation, and a full `render()` smoke test) without needing a browser. Run
-it with:
+separation, the breakable armor pool, the Retreating Enemy's flee/return
+behavior, the full Progression/skill-tree system, the Bestiary, both core
+abilities and all their secondary upgrades, and a full `render()` smoke
+test) without needing a browser. Run it with:
 
 ```
 node test_logic.js

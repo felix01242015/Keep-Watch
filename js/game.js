@@ -9,7 +9,8 @@ class Game {
   constructor(canvas) {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d");
-    this.state = "menu"; // menu | playing | gameover
+    this.state = "menu"; // menu | chooseCore | skilltree | bestiary | playing | gameover
+    this._pendingStart = null; // {difficulty, mapId} — used when gating the first game start on a core-ability choice
     this.paused = false;
     this.gameSpeed = 1;
     this.difficulty = "normal";
@@ -32,6 +33,20 @@ class Game {
     this.particles = [];
     this.floatingTexts = [];
     this.poisonPools = [];
+    this.firePatches = [];
+
+    // Fireball core ability
+    this.fireballCooldown = 0;
+    this.abilityTargeting = false;
+    // Hardened Vitality secondaries
+    this.lifeRegenTimer = 0;
+    this.lastStandActive = false;
+    this.lastStandTimer = 0;
+    this.lastStandUsedThisRun = false;
+    // Retreating Enemy — count of enemies that fled off the entrance this
+    // run, injected into the *next* wave's spawn queue (can snowball
+    // indefinitely if the player keeps letting them escape).
+    this.returningRetreaters = 0;
 
     this.gold = 0;
     this.lives = 0;
@@ -163,12 +178,23 @@ class Game {
   // Game lifecycle
   // -------------------------------------------------------------------
   startGame(difficulty, mapId) {
+    // The two core abilities (Fireball / Hardened Vitality) are chosen once,
+    // permanently, the first time the player ever starts a run. Gate here
+    // rather than forcing it — if it's already been chosen this is a no-op.
+    if (!PROGRESSION.coreAbility) {
+      this._pendingStart = { difficulty, mapId };
+      this.state = "chooseCore";
+      return;
+    }
     const diff = DIFFICULTIES[difficulty] || DIFFICULTIES.normal;
     this.difficulty = difficulty;
     this.setMap(mapId || this.selectedMapId || DEFAULT_MAP_ID);
     this.gold = diff.startGold;
-    this.lives = diff.startLives;
-    this.startLives = diff.startLives;
+    let lives = diff.startLives;
+    if (PROGRESSION.coreAbility === "vitality") lives *= 2;
+    lives += PROGRESSION.statMult("livesFlat");
+    this.lives = Math.round(lives);
+    this.startLives = this.lives;
     this.enemyHpMult = diff.enemyHpMult;
     this.wave = 0;
     this.score = 0;
@@ -180,6 +206,14 @@ class Game {
     this.particles = [];
     this.floatingTexts = [];
     this.poisonPools = [];
+    this.firePatches = [];
+    this.fireballCooldown = 0;
+    this.abilityTargeting = false;
+    this.lifeRegenTimer = 0;
+    this.lastStandActive = false;
+    this.lastStandTimer = 0;
+    this.lastStandUsedThisRun = false;
+    this.returningRetreaters = 0;
     this.selectedTower = null;
     this.placingType = null;
     this.waveActive = false;
@@ -242,14 +276,40 @@ class Game {
     for (const p of this.projectiles) p.update(dt, this);
     for (const l of this.lightnings) l.update(dt);
     for (const p of this.poisonPools) p.update(dt, this);
+    for (const p of this.firePatches) p.update(dt, this);
     this._applyAuras();
     for (const e of this.enemies) e.update(dt);
     for (const p of this.particles) p.update(dt);
     for (const f of this.floatingTexts) f.update(dt);
 
+    if (this.fireballCooldown > 0) this.fireballCooldown -= dt;
+    const vitalityFlags = PROGRESSION.vitalityFlags();
+    if (vitalityFlags.regen && this.lives < this.startLives) {
+      this.lifeRegenTimer += dt;
+      if (this.lifeRegenTimer >= 45) {
+        this.lifeRegenTimer = 0;
+        this.lives = Math.min(this.startLives, this.lives + 1);
+        this.floatingTexts.push(new FloatingText(FIELD_W / 2, FIELD_Y0 + 40, "+1 life (Regeneration)", "#4ade80", 15));
+        SFX.heal();
+      }
+    }
+    if (this.lastStandActive) {
+      this.lastStandTimer -= dt;
+      if (this.lastStandTimer <= 0) this.lastStandActive = false;
+    }
+
     for (const e of this.enemies) {
       if (e.wantsHealPulse && !e.dead && !e.reachedEnd) this.applyHealPulse(e);
       if (e.wantsSummon && !e.dead && !e.reachedEnd) this.spawnSummon(e);
+      if (e.wantsArmorBreakFx) {
+        e.wantsArmorBreakFx = false;
+        this.spawnHitParticles(e.x, e.y, "#cbd5e1", true);
+      }
+      if (e.wantsRetreatAnnounce) {
+        e.wantsRetreatAnnounce = false;
+        this.floatingTexts.push(new FloatingText(e.x, e.y - e.radius - 16, "Armor broken — fleeing!", "#f97316", 13));
+        SFX.retreat();
+      }
     }
 
     if (this.shake > 0) this.shake -= dt * 3;
@@ -262,13 +322,24 @@ class Game {
     for (const e of this.enemies) {
       if (e.dead && !e._counted) {
         e._counted = true;
-        this.gold += e.reward;
-        this.score += e.reward * 2;
+        const goldGain = Math.round(e.reward * (1 + PROGRESSION.statMult("goldMult")));
+        this.gold += goldGain;
+        this.score += goldGain * 2;
         this.kills++;
+        BESTIARY.recordKill(e.type);
+        const xpResult = PROGRESSION.addXP(xpForKill(e.def));
         this.spawnDeathBurst(e);
-        this.floatingTexts.push(new FloatingText(e.x, e.y - 10, `+${e.reward}`, "#facc15"));
+        this.floatingTexts.push(new FloatingText(e.x, e.y - 10, `+${goldGain}`, "#facc15"));
         SFX.death();
+        if (xpResult.leveledUp) {
+          this.banner = { text: `\u2605 Level Up! You are now level ${xpResult.level} \u2605`, life: 2.6, maxLife: 2.6, big: true };
+          SFX.levelUp();
+        }
         if (e.def.splitsInto) this.spawnSplit(e);
+        if (vitalityFlags.surge && this.lives < this.startLives && Math.random() < 0.08) {
+          this.lives = Math.min(this.startLives, this.lives + 1);
+          this.floatingTexts.push(new FloatingText(e.x, e.y - 24, "+1 life (Surge)", "#4ade80", 13));
+        }
         // Reaper special boss: drains life from any enemy that dies nearby.
         for (const r of this.enemies) {
           if (r === e || r.dead || r.reachedEnd || !r.def.drainRadius) continue;
@@ -280,13 +351,34 @@ class Game {
       }
       if (e.reachedEnd && !e._counted) {
         e._counted = true;
-        this.lives -= e.def.lifeCost;
-        this.shake = 1;
-        this.spawnLeakBurst(e);
-        SFX.lifeLost();
-        if (this.lives <= 0) {
-          this.lives = 0;
-          this.gameOver();
+        if (e.retreatEscaped) {
+          // Retreating Enemy successfully fled — no life lost, but it's
+          // queued to return (fully refreshed) with the next wave. This can
+          // stack indefinitely if repeat escapes keep happening.
+          this.returningRetreaters++;
+          this.spawnHitParticles(e.x, e.y, "#94a3b8");
+          this.floatingTexts.push(new FloatingText(e.x, e.y - 10, `${e.def.name} escaped!`, "#f97316", 14));
+        } else {
+          let lifeCost = e.def.lifeCost;
+          if (vitalityFlags.fortress) lifeCost = Math.max(1, lifeCost - 1);
+          if (this.lastStandActive) {
+            // Invulnerability window from Last Stand — leaks cost nothing.
+          } else if (vitalityFlags.lastStand && !this.lastStandUsedThisRun && this.lives - lifeCost <= 0) {
+            this.lastStandUsedThisRun = true;
+            this.lastStandActive = true;
+            this.lastStandTimer = 10;
+            this.banner = { text: "\u2694 LAST STAND! 10s of invulnerability \u2694", life: 3, maxLife: 3, big: true, danger: true };
+            SFX.milestone();
+          } else {
+            this.lives -= lifeCost;
+          }
+          this.shake = 1;
+          this.spawnLeakBurst(e);
+          SFX.lifeLost();
+          if (this.lives <= 0) {
+            this.lives = 0;
+            this.gameOver();
+          }
         }
       }
     }
@@ -297,6 +389,7 @@ class Game {
     this.particles = this.particles.filter((p) => !p.dead);
     this.floatingTexts = this.floatingTexts.filter((f) => !f.dead);
     this.poisonPools = this.poisonPools.filter((p) => !p.dead);
+    this.firePatches = this.firePatches.filter((p) => !p.dead);
 
     if (this.selectedTower && !this.towers.includes(this.selectedTower)) {
       this.selectedTower = null;
@@ -308,11 +401,23 @@ class Game {
     this.wave++;
     this.spawnQueue = this.upcomingWave || generateWave(this.wave);
     this.upcomingWave = generateWave(this.wave + 1);
+    // Any Retreating Enemies that escaped off the entrance last wave come
+    // back now, fully refreshed — tacked onto the end of the queue.
+    if (this.returningRetreaters > 0) {
+      const { hpMult, speedMult, rewardMult } = waveScaling(this.wave);
+      let delayAcc = this.spawnQueue.length ? this.spawnQueue[this.spawnQueue.length - 1].delay : 0.5;
+      for (let i = 0; i < this.returningRetreaters; i++) {
+        delayAcc += 1.1;
+        this.spawnQueue.push({ type: "retreater", delay: delayAcc, hpMult, speedMult, rewardMult });
+      }
+      this.returningRetreaters = 0;
+    }
     this.spawnClock = 0;
     this.waveActive = true;
     if (earlyBonus) {
-      this.gold += earlyBonus;
-      this.floatingTexts.push(new FloatingText(FIELD_W / 2, FIELD_Y0 + 40, `Early bonus +${earlyBonus}`, "#facc15", 18));
+      const bonus = Math.round(earlyBonus * (1 + PROGRESSION.statMult("earlyBonusMult")));
+      this.gold += bonus;
+      this.floatingTexts.push(new FloatingText(FIELD_W / 2, FIELD_Y0 + 40, `Early bonus +${bonus}`, "#facc15", 18));
     }
     const specialBoss = this.spawnQueue.find((entry) => ENEMY_TYPES[entry.type].isSpecialBoss);
     if (specialBoss) {
@@ -480,6 +585,72 @@ class Game {
   }
 
   // -------------------------------------------------------------------
+  // Fireball core ability (only usable if PROGRESSION.coreAbility === "fireball")
+  // -------------------------------------------------------------------
+  fireballBaseCooldown() {
+    return PROGRESSION.fireballFlags().quickCast ? 32 : 40;
+  }
+
+  castFireball(x, y) {
+    if (PROGRESSION.coreAbility !== "fireball" || this.fireballCooldown > 0) return false;
+    const flags = PROGRESSION.fireballFlags();
+    const radius = flags.bigBlast ? 126 : 90;
+    const damage = 130 + this.wave * 5;
+    const hitIds = new Set();
+    for (const e of this.enemies) {
+      if (e.dead || e.reachedEnd) continue;
+      if (dist(x, y, e.x, e.y) <= radius) {
+        this.damageEnemy(e, damage, null, 0.5);
+        hitIds.add(e.id);
+      }
+    }
+    if (flags.shrapnel) {
+      // 6 fragments punch outward beyond the main blast, tagging a few more targets.
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * TAU;
+        const fx = x + Math.cos(a) * radius * 1.6;
+        const fy = y + Math.sin(a) * radius * 1.6;
+        let best = null;
+        let bestD = 50;
+        for (const e of this.enemies) {
+          if (hitIds.has(e.id) || e.dead || e.reachedEnd) continue;
+          const d = dist(fx, fy, e.x, e.y);
+          if (d < bestD) {
+            bestD = d;
+            best = e;
+          }
+        }
+        if (best) {
+          this.damageEnemy(best, damage * 0.45, null, 0.5);
+          hitIds.add(best.id);
+          this.spawnHitParticles(best.x, best.y, "#fb923c");
+        }
+        this.particles.push(new Particle(x, y, Math.cos(a) * 220, Math.sin(a) * 220, "#fb923c", 0.3, 3));
+      }
+    }
+    if (flags.leavesFire) {
+      this.firePatches.push(new FirePatch(x, y, radius * 0.75, damage * 0.12, 4));
+    }
+    this.spawnExplosion(x, y, radius, "#f97316");
+    this.shake = Math.max(this.shake, 1.3);
+    SFX.fireball();
+    this.fireballCooldown = this.fireballBaseCooldown();
+    return true;
+  }
+
+  // -------------------------------------------------------------------
+  // Skill-tree-adjusted shop pricing
+  // -------------------------------------------------------------------
+  getTowerCost(typeKey) {
+    const def = TOWER_TYPES[typeKey];
+    return Math.max(1, Math.round(def.cost * (1 + PROGRESSION.statMult("buyCostMult"))));
+  }
+
+  getUpgradeCost(tower) {
+    return Math.max(1, Math.round(towerUpgradeCost(tower.type, tower.level) * (1 + PROGRESSION.statMult("upgradeCostMult"))));
+  }
+
+  // -------------------------------------------------------------------
   // Tower placement
   // -------------------------------------------------------------------
   canPlaceAt(x, y) {
@@ -494,7 +665,8 @@ class Game {
 
   placeTower(typeKey, x, y) {
     const def = TOWER_TYPES[typeKey];
-    if (!def || this.gold < def.cost) {
+    const cost = this.getTowerCost(typeKey);
+    if (!def || this.gold < cost) {
       SFX.error();
       return false;
     }
@@ -502,7 +674,7 @@ class Game {
       SFX.error();
       return false;
     }
-    this.gold -= def.cost;
+    this.gold -= cost;
     const tower = new Tower(typeKey, x, y);
     this.towers.push(tower);
     SFX.place();
@@ -511,7 +683,7 @@ class Game {
 
   upgradeTower(tower) {
     if (tower.level >= MAX_LEVEL) return false;
-    const cost = towerUpgradeCost(tower.type, tower.level);
+    const cost = this.getUpgradeCost(tower);
     if (this.gold < cost) {
       SFX.error();
       return false;
@@ -533,6 +705,7 @@ class Game {
 
   cancelPlacing() {
     this.placingType = null;
+    this.abilityTargeting = false;
   }
 
   // -------------------------------------------------------------------
@@ -577,6 +750,15 @@ class Game {
         return;
       }
     }
+    if ((e.key === "v" || e.key === "V") && PROGRESSION.coreAbility === "fireball") {
+      if (this.fireballCooldown <= 0) {
+        this.abilityTargeting = !this.abilityTargeting;
+        this.placingType = null;
+      } else {
+        SFX.error();
+      }
+      return;
+    }
     const idx = "qwerty".indexOf(e.key.toLowerCase());
     if (idx >= 0 && idx < TOWER_ORDER.length) {
       this.placingType = this.placingType === TOWER_ORDER[idx] ? null : TOWER_ORDER[idx];
@@ -596,6 +778,18 @@ class Game {
     this._keepPlacing = shiftKey;
     if (this.state === "menu") {
       this._handleMenuClick(x, y);
+      return;
+    }
+    if (this.state === "chooseCore") {
+      this._handleChooseCoreClick(x, y);
+      return;
+    }
+    if (this.state === "skilltree") {
+      this._handleSkillTreeClick(x, y);
+      return;
+    }
+    if (this.state === "bestiary") {
+      this._handleBestiaryClick(x, y);
       return;
     }
     if (this.state === "gameover") {
@@ -622,12 +816,22 @@ class Game {
       }
       return;
     }
+    if (this._hitButton("ability", x, y)) {
+      if (this.fireballCooldown <= 0) {
+        this.abilityTargeting = !this.abilityTargeting;
+        this.placingType = null;
+      } else {
+        SFX.error();
+      }
+      return;
+    }
 
     // Sidebar tower shop buttons
     for (const key of TOWER_ORDER) {
       if (this._hitButton("shop_" + key, x, y)) {
         this.placingType = this.placingType === key ? null : key;
         this.selectedTower = null;
+        this.abilityTargeting = false;
         return;
       }
     }
@@ -653,6 +857,12 @@ class Game {
 
     // Clicks inside the play field
     if (x < FIELD_W && y > FIELD_Y0) {
+      if (this.abilityTargeting) {
+        const cast = this.castFireball(x, y);
+        if (cast) this.abilityTargeting = false;
+        else SFX.error();
+        return;
+      }
       if (this.placingType) {
         const ok = this.placeTower(this.placingType, x, y);
         if (ok && !this._keepPlacing) this.placingType = null;
@@ -683,6 +893,78 @@ class Game {
     }
     if (this._hitButton("start", x, y)) {
       this.startGame(this.selectedDifficulty, this.selectedMapId);
+      return;
+    }
+    if (this._hitButton("openSkillTree", x, y)) {
+      this.state = "skilltree";
+      SFX.place();
+      return;
+    }
+    if (this._hitButton("openBestiary", x, y)) {
+      this.state = "bestiary";
+      SFX.place();
+      return;
+    }
+  }
+
+  _handleChooseCoreClick(x, y) {
+    if (this._hitButton("core_fireball", x, y)) {
+      PROGRESSION.purchase("core_fireball");
+      SFX.milestone();
+      this._afterChooseCore();
+      return;
+    }
+    if (this._hitButton("core_vitality", x, y)) {
+      PROGRESSION.purchase("core_vitality");
+      SFX.milestone();
+      this._afterChooseCore();
+      return;
+    }
+  }
+
+  _afterChooseCore() {
+    const pending = this._pendingStart;
+    this._pendingStart = null;
+    if (pending) {
+      this.startGame(pending.difficulty, pending.mapId);
+    } else {
+      this.state = "menu";
+    }
+  }
+
+  _handleSkillTreeClick(x, y) {
+    if (this._hitButton("skilltree_back", x, y)) {
+      this.state = "menu";
+      return;
+    }
+    if (this._hitButton("skilltree_respec", x, y)) {
+      PROGRESSION.respec();
+      SFX.sell();
+      return;
+    }
+    for (const node of SKILL_NODES) {
+      if (node.type === "root") continue;
+      if (this._hitButton("node_" + node.id, x, y)) {
+        if (node.type === "core") {
+          if (PROGRESSION.coreAbility === null) {
+            PROGRESSION.purchase(node.id);
+            SFX.milestone();
+          }
+        } else if (PROGRESSION.canPurchase(node.id)) {
+          PROGRESSION.purchase(node.id);
+          SFX.upgrade();
+        } else {
+          SFX.error();
+        }
+        return;
+      }
+    }
+  }
+
+  _handleBestiaryClick(x, y) {
+    if (this._hitButton("bestiary_back", x, y)) {
+      this.state = "menu";
+      return;
     }
   }
 
@@ -709,6 +991,21 @@ class Game {
       this._drawMenu();
       return;
     }
+    if (this.state === "chooseCore") {
+      ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
+      this._drawChooseCore();
+      return;
+    }
+    if (this.state === "skilltree") {
+      ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
+      this._drawSkillTree();
+      return;
+    }
+    if (this.state === "bestiary") {
+      ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
+      this._drawBestiary();
+      return;
+    }
 
     ctx.save();
     if (this.shake > 0) {
@@ -720,6 +1017,7 @@ class Game {
     this._drawDecorations();
     this._drawPath();
     this._drawPoisonPools();
+    this._drawFirePatches();
     this._drawRangePreviews();
     this._drawTowers();
     this._drawEnemies();
@@ -899,6 +1197,35 @@ class Game {
         ctx.fillStyle = "#d9f99d";
         ctx.beginPath();
         ctx.arc(bx, by, 2 + bp * 2, 0, TAU);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  _drawFirePatches() {
+    const ctx = this.ctx;
+    for (const p of this.firePatches) {
+      const t = p.life / p.maxLife;
+      const wob = 1 + Math.sin(this.time * 6 + p.x) * 0.05;
+      ctx.save();
+      ctx.globalAlpha = clamp(t * 1.2, 0, 0.6);
+      const grad = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.radius * wob);
+      grad.addColorStop(0, "rgba(251,146,60,0.7)");
+      grad.addColorStop(0.6, "rgba(234,88,12,0.45)");
+      grad.addColorStop(1, "rgba(124,45,18,0)");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.radius * wob, 0, TAU);
+      ctx.fill();
+      for (let i = 0; i < 3; i++) {
+        const fp = (this.time * 1.4 + i * 0.4 + p.x * 0.01) % 1;
+        const fx = p.x + Math.sin(this.time * 3 + i * 4 + p.y) * p.radius * 0.5;
+        const fy = p.y - fp * 16;
+        ctx.globalAlpha = clamp((1 - fp) * t, 0, 0.7);
+        ctx.fillStyle = i % 2 === 0 ? "#fde68a" : "#fb923c";
+        ctx.beginPath();
+        ctx.arc(fx, fy, 2.5 + fp * 2, 0, TAU);
         ctx.fill();
       }
       ctx.restore();
@@ -1659,6 +1986,20 @@ class Game {
         ctx.arc(e.radius * 0.3, -e.radius * 0.1, 2.6, 0, TAU);
         ctx.fill();
         ctx.restore();
+      } else if (e.def.shape === "retreater") {
+        drawPolygon(ctx, 0, 0, e.radius, 5, Math.PI / 5);
+        ctx.fill();
+        ctx.strokeStyle = flash ? "#fff" : e.def.dark;
+        ctx.lineWidth = 3.5;
+        ctx.stroke();
+        // Riveted armor plates around the rim hint at the heavy plating.
+        ctx.fillStyle = flash ? "#fff" : "#cbd5e1";
+        for (let i = 0; i < 5; i++) {
+          const a = (i / 5) * TAU + Math.PI / 5;
+          ctx.beginPath();
+          ctx.arc(Math.cos(a) * e.radius * 0.6, Math.sin(a) * e.radius * 0.6, 2, 0, TAU);
+          ctx.fill();
+        }
       } else {
         ctx.beginPath();
         ctx.arc(0, 0, e.radius, 0, TAU);
@@ -1703,13 +2044,49 @@ class Game {
           ctx.fill();
         }
       }
+      if (e.retreating) {
+        ctx.fillStyle = `rgba(249,115,22,${0.18 + 0.1 * Math.sin(e.wobble * 3)})`;
+        ctx.beginPath();
+        ctx.arc(0, 0, e.radius + 5, 0, TAU);
+        ctx.fill();
+      }
       ctx.restore();
+
+      if (e.retreating) {
+        // Chevrons pointing back the way it came — impossible to miss.
+        ctx.save();
+        ctx.translate(e.x, e.y - e.radius - 22);
+        ctx.fillStyle = "#fb923c";
+        ctx.font = "bold 11px Segoe UI, Arial";
+        ctx.textAlign = "center";
+        ctx.fillText("\u00AB\u00AB FLEEING", 0, 0);
+        ctx.restore();
+      }
 
       // health bar
       const w = e.radius * 2.2;
       const hpFrac = clamp(e.hp / e.maxHp, 0, 1);
       const barY = e.y - e.radius - 12;
       ctx.save();
+      if (e.armorMax > 0) {
+        // Armor bar sits just above the health bar — a second, breakable
+        // pool of hit points that damage must chew through first.
+        const armorFrac = clamp(e.armorHp / e.armorMax, 0, 1);
+        const abarY = barY - 7;
+        ctx.fillStyle = "rgba(0,0,0,0.5)";
+        roundRect(ctx, e.x - w / 2 - 1, abarY - 1, w + 2, 5, 2);
+        ctx.fill();
+        if (armorFrac > 0) {
+          ctx.fillStyle = "#94a3b8";
+          roundRect(ctx, e.x - w / 2, abarY, w * armorFrac, 3, 2);
+          ctx.fill();
+        } else {
+          // Broken armor: a thin cracked red sliver instead of the steel bar.
+          ctx.fillStyle = "rgba(239,68,68,0.6)";
+          roundRect(ctx, e.x - w / 2, abarY, w, 3, 2);
+          ctx.fill();
+        }
+      }
       ctx.fillStyle = "rgba(0,0,0,0.5)";
       roundRect(ctx, e.x - w / 2 - 1, barY - 1, w + 2, 6, 2);
       ctx.fill();
@@ -1828,6 +2205,27 @@ class Game {
   }
 
   _drawPlacementPreview() {
+    if (this.abilityTargeting && this.mouse.inCanvas && this.mouse.x < FIELD_W) {
+      const ctx = this.ctx;
+      const flags = PROGRESSION.fireballFlags();
+      const radius = flags.bigBlast ? 126 : 90;
+      ctx.save();
+      ctx.globalAlpha = 0.28;
+      ctx.fillStyle = "#f97316";
+      ctx.beginPath();
+      ctx.arc(this.mouse.x, this.mouse.y, radius, 0, TAU);
+      ctx.fill();
+      ctx.globalAlpha = 0.85;
+      ctx.strokeStyle = "#fb923c";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 5]);
+      ctx.beginPath();
+      ctx.arc(this.mouse.x, this.mouse.y, radius, 0, TAU);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+      return;
+    }
     if (!this.placingType || !this.mouse.inCanvas) return;
     if (this.mouse.x > FIELD_W) return;
     const ctx = this.ctx;
@@ -1942,7 +2340,7 @@ class Game {
       { text: `HP  ${Math.max(0, Math.ceil(e.hp))} / ${Math.round(e.maxHp)}`, color: "#e5e7eb" },
       { text: `Speed  ${Math.round(e.speed)} px/s`, color: "#e5e7eb" },
     ];
-    if (e.def.armor) statLines.push({ text: `Armor  ${e.def.armor}`, color: "#94a3b8" });
+    if (e.armorMax > 0) statLines.push({ text: `Armor  ${Math.max(0, Math.ceil(e.armorHp))} / ${e.armorMax}${e.armorBroken ? " (broken)" : ""}`, color: e.armorBroken ? "#ef4444" : "#94a3b8" });
     statLines.push({ text: `Reward  ${e.reward}g`, color: "#facc15" });
 
     const statuses = [];
@@ -1952,6 +2350,7 @@ class Game {
     if (e.freezeTimer > 0) statuses.push({ text: "\u2744 Frozen", color: "#e0f2fe" });
     else if (e.slowTimer > 0) statuses.push({ text: "\u2744 Slowed", color: "#7dd3fc" });
     if (e.poisonTimer > 0) statuses.push({ text: "\u2620 Poisoned", color: "#a3e635" });
+    if (e.retreating) statuses.push({ text: "\u00AB Fleeing to entrance", color: "#fb923c" });
 
     const rowH = 15;
     const headerH = 22;
@@ -2026,14 +2425,49 @@ class Game {
     ctx.fillStyle = "#8aa0b4";
     ctx.fillText("TOWER DEFENSE", 16, 42);
 
-    this._drawStat(200, "\u25CF", "#facc15", `${this.gold}`, "Gold");
+    this._drawStat(190, "\u25CF", "#facc15", `${this.gold}`, "Gold");
     const lowLives = this.lives <= Math.max(3, Math.round((this.startLives || 20) * 0.2));
-    this._drawStat(320, "\u2665", "#ef4444", `${this.lives}`, "Lives", lowLives);
-    this._drawStat(440, "\u2691", "#38bdf8", `${this.wave}`, "Wave");
-    this._drawStat(560, "\u2605", "#a78bfa", `${this.score}`, "Score");
+    this._drawStat(300, "\u2665", "#ef4444", `${this.lives}`, "Lives", lowLives);
+    this._drawStat(410, "\u2691", "#38bdf8", `${this.wave}`, "Wave");
+    this._drawStat(520, "\u2605", "#a78bfa", `${this.score}`, "Score");
+    ctx.save();
+    ctx.fillStyle = "#22d3ee";
+    ctx.font = "bold 13px Segoe UI, Arial";
+    ctx.textAlign = "left";
+    ctx.fillText(`\u2728 Lv.${PROGRESSION.level}`, 630, 22);
+    ctx.fillStyle = "#5b6472";
+    ctx.font = "9px Segoe UI, Arial";
+    ctx.fillText("LEVEL", 630, 38);
+    ctx.restore();
+
+    // Fireball core ability button (only for players who picked that path)
+    if (PROGRESSION.coreAbility === "fireball") {
+      const abBtn = this._button("ability", 770, 10, 96, 36);
+      const ready = this.fireballCooldown <= 0;
+      ctx.fillStyle = this.abilityTargeting ? "#ea580c" : ready ? "#c2410c" : "#374151";
+      roundRect(ctx, abBtn.x, abBtn.y, abBtn.w, abBtn.h, 6);
+      ctx.fill();
+      if (this.abilityTargeting) {
+        ctx.strokeStyle = "#fdba74";
+        ctx.lineWidth = 2;
+        roundRect(ctx, abBtn.x, abBtn.y, abBtn.w, abBtn.h, 6);
+        ctx.stroke();
+      }
+      ctx.font = "bold 11px Segoe UI, Arial";
+      ctx.textAlign = "center";
+      if (ready) {
+        ctx.fillStyle = "#fff";
+        ctx.fillText("\u{1F525} Fireball [V]", abBtn.x + abBtn.w / 2, abBtn.y + abBtn.h / 2 + 1);
+      } else {
+        ctx.fillStyle = "#9ca3af";
+        ctx.fillText(`Fireball ${Math.ceil(this.fireballCooldown)}s`, abBtn.x + abBtn.w / 2, abBtn.y + abBtn.h / 2 + 1);
+      }
+    } else {
+      delete this.buttons.ability;
+    }
 
     // Start wave button
-    const swBtn = this._button("startWave", 760, 10, 150, 36);
+    const swBtn = this._button("startWave", 886, 10, 150, 36);
     const canStart = !this.waveActive;
     ctx.fillStyle = canStart ? "#16a34a" : "#374151";
     roundRect(ctx, swBtn.x, swBtn.y, swBtn.w, swBtn.h, 6);
@@ -2049,7 +2483,7 @@ class Game {
     }
 
     // Pause
-    const pauseBtn = this._button("pause", 920, 10, 56, 36);
+    const pauseBtn = this._button("pause", 1046, 10, 56, 36);
     ctx.fillStyle = this.paused ? "#f59e0b" : "#1f2937";
     roundRect(ctx, pauseBtn.x, pauseBtn.y, pauseBtn.w, pauseBtn.h, 6);
     ctx.fill();
@@ -2058,7 +2492,7 @@ class Game {
     ctx.fillText(this.paused ? "\u25B6" : "\u2016", pauseBtn.x + pauseBtn.w / 2, pauseBtn.y + pauseBtn.h / 2 + 1);
 
     // Speed
-    const speedBtn = this._button("speed", 984, 10, 56, 36);
+    const speedBtn = this._button("speed", 1110, 10, 56, 36);
     ctx.fillStyle = "#1f2937";
     roundRect(ctx, speedBtn.x, speedBtn.y, speedBtn.w, speedBtn.h, 6);
     ctx.fill();
@@ -2066,7 +2500,7 @@ class Game {
     ctx.fillText(`${this.gameSpeed}x`, speedBtn.x + speedBtn.w / 2, speedBtn.y + speedBtn.h / 2 + 1);
 
     // Mute
-    const muteBtn = this._button("mute", 1048, 10, 40, 36);
+    const muteBtn = this._button("mute", 1174, 10, 40, 36);
     ctx.fillStyle = "#1f2937";
     roundRect(ctx, muteBtn.x, muteBtn.y, muteBtn.w, muteBtn.h, 6);
     ctx.fill();
@@ -2153,7 +2587,8 @@ class Game {
       const bw = SIDEBAR_W - 24;
       const bh = 50;
       const btn = this._button("shop_" + key, bx, by, bw, bh);
-      const affordable = this.gold >= def.cost;
+      const shopCost = this.getTowerCost(key);
+      const affordable = this.gold >= shopCost;
       const active = this.placingType === key;
 
       ctx.fillStyle = active ? "rgba(250,204,21,0.18)" : "rgba(255,255,255,0.04)";
@@ -2186,7 +2621,7 @@ class Game {
       ctx.fillStyle = "#facc15";
       ctx.font = "bold 11px Segoe UI, Arial";
       ctx.textAlign = "right";
-      ctx.fillText(`${def.cost}g`, btn.x + bw - 8, btn.y + 19);
+      ctx.fillText(`${shopCost}g`, btn.x + bw - 8, btn.y + 19);
       ctx.textAlign = "left";
       ctx.fillStyle = "#9ca3af";
       ctx.font = "10px Segoe UI, Arial";
@@ -2258,7 +2693,7 @@ class Game {
 
       const maxed = t.level >= MAX_LEVEL;
       const upBtn = this._button("upgrade", sx + 12, panelY + 142, SIDEBAR_W - 24, 32);
-      const cost = maxed ? 0 : towerUpgradeCost(t.type, t.level);
+      const cost = maxed ? 0 : this.getUpgradeCost(t);
       const canUp = !maxed && this.gold >= cost;
       ctx.fillStyle = maxed ? "#374151" : canUp ? "#2563eb" : "#1f2937";
       roundRect(ctx, upBtn.x, upBtn.y, upBtn.w, upBtn.h, 6);
@@ -2410,13 +2845,74 @@ class Game {
     ctx.font = "bold 18px Segoe UI, Arial";
     ctx.fillText("START DEFENSE", CANVAS_W / 2, startBtnY + 33);
 
+    // ---- Player level / XP progress ---------------------------------
+    const metaY = startBtnY + 66;
+    const barW = 340, barH = 9;
+    ctx.font = "bold 11px Segoe UI, Arial";
+    ctx.fillStyle = "#67e8f9";
+    ctx.textAlign = "left";
+    ctx.fillText(`LEVEL ${PROGRESSION.level}`, CANVAS_W / 2 - barW / 2, metaY - 6);
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "10px Segoe UI, Arial";
+    ctx.fillText(`${PROGRESSION.xpIntoLevel} / ${PROGRESSION.xpForNext} XP  \u2022  ${PROGRESSION.availablePoints} skill pt${PROGRESSION.availablePoints === 1 ? "" : "s"} to spend`, CANVAS_W / 2 + barW / 2, metaY - 6);
+    ctx.textAlign = "center";
+    ctx.fillStyle = "rgba(0,0,0,0.4)";
+    roundRect(ctx, CANVAS_W / 2 - barW / 2, metaY, barW, barH, 4);
+    ctx.fill();
+    const xpFrac = clamp(PROGRESSION.xpIntoLevel / PROGRESSION.xpForNext, 0, 1);
+    ctx.fillStyle = "#22d3ee";
+    roundRect(ctx, CANVAS_W / 2 - barW / 2, metaY, barW * xpFrac, barH, 4);
+    ctx.fill();
+
+    // ---- Skill tree / bestiary navigation ----------------------------
+    const navY = metaY + 24;
+    const navW = 190, navH = 38, navGap = 18;
+    const navStartX = CANVAS_W / 2 - navW - navGap / 2;
+
+    const stBtn = this._button("openSkillTree", navStartX, navY, navW, navH);
+    const stHover = this.mouse.inCanvas && pointInRect(this.mouse.x, this.mouse.y, stBtn.x, stBtn.y, stBtn.w, stBtn.h);
+    ctx.fillStyle = stHover ? "rgba(167,139,250,0.28)" : "rgba(167,139,250,0.14)";
+    roundRect(ctx, stBtn.x, stBtn.y, stBtn.w, stBtn.h, 8);
+    ctx.fill();
+    ctx.strokeStyle = "#a78bfa";
+    ctx.lineWidth = 1.5;
+    roundRect(ctx, stBtn.x, stBtn.y, stBtn.w, stBtn.h, 8);
+    ctx.stroke();
+    ctx.fillStyle = "#e9d5ff";
+    ctx.font = "bold 13px Segoe UI, Arial";
+    ctx.fillText("\u2726 SKILL TREE", stBtn.x + stBtn.w / 2, stBtn.y + stBtn.h / 2 + 1);
+    if (PROGRESSION.availablePoints > 0) {
+      ctx.save();
+      ctx.fillStyle = "#facc15";
+      ctx.beginPath();
+      ctx.arc(stBtn.x + stBtn.w - 10, stBtn.y + 8, 8, 0, TAU);
+      ctx.fill();
+      ctx.fillStyle = "#1c1530";
+      ctx.font = "bold 10px Segoe UI, Arial";
+      ctx.fillText(String(PROGRESSION.availablePoints), stBtn.x + stBtn.w - 10, stBtn.y + 9);
+      ctx.restore();
+    }
+
+    const bstBtn = this._button("openBestiary", navStartX + navW + navGap, navY, navW, navH);
+    const bstHover = this.mouse.inCanvas && pointInRect(this.mouse.x, this.mouse.y, bstBtn.x, bstBtn.y, bstBtn.w, bstBtn.h);
+    ctx.fillStyle = bstHover ? "rgba(56,189,248,0.28)" : "rgba(56,189,248,0.14)";
+    roundRect(ctx, bstBtn.x, bstBtn.y, bstBtn.w, bstBtn.h, 8);
+    ctx.fill();
+    ctx.strokeStyle = "#38bdf8";
+    roundRect(ctx, bstBtn.x, bstBtn.y, bstBtn.w, bstBtn.h, 8);
+    ctx.stroke();
+    ctx.fillStyle = "#bae6fd";
+    ctx.fillText("\u2318 ENEMY INDEX", bstBtn.x + bstBtn.w / 2, bstBtn.y + bstBtn.h / 2 + 1);
+
     // ---- Footer -----------------------------------------------------
+    const footerY = navY + navH + 20;
     ctx.fillStyle = "#64748b";
     ctx.font = "12px Segoe UI, Arial";
-    ctx.fillText(`High Score: ${this.highScore}`, CANVAS_W / 2, startBtnY + 74);
+    ctx.fillText(`High Score: ${this.highScore}`, CANVAS_W / 2, footerY);
     ctx.font = "11px Segoe UI, Arial";
     ctx.fillStyle = "#4b5768";
-    ctx.fillText("Mouse: place & manage towers   \u2022   Space: start wave   \u2022   P: pause   \u2022   F: fullscreen", CANVAS_W / 2, startBtnY + 92);
+    ctx.fillText("Mouse: place & manage towers   \u2022   Space: start wave   \u2022   P: pause   \u2022   F: fullscreen   \u2022   V: fireball", CANVAS_W / 2, footerY + 18);
 
     ctx.restore();
   }
@@ -2531,6 +3027,427 @@ class Game {
     ctx.restore();
   }
 
+  // -------------------------------------------------------------------
+  // Choose-Core screen — shown once, the very first time a player starts a
+  // run, to permanently pick one of the two core abilities.
+  // -------------------------------------------------------------------
+  _drawChooseCore() {
+    const ctx = this.ctx;
+    ctx.save();
+    this._drawMenuBackground(ctx, this.time);
+
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#facc15";
+    ctx.font = "bold 34px Georgia, 'Segoe UI', Arial";
+    ctx.shadowColor = "rgba(250,204,21,0.55)";
+    ctx.shadowBlur = 20;
+    ctx.fillText("Choose Your Power", CANVAS_W / 2, 130);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "#cbd5e1";
+    ctx.font = "italic 14px Segoe UI, Arial";
+    ctx.fillText("This is permanent (you can always Respec later from the Skill Tree).", CANVAS_W / 2, 158);
+
+    const cardW = 380, cardH = 400, gap = 60;
+    const startX = CANVAS_W / 2 - (cardW * 2 + gap) / 2;
+    const cardY = 200;
+
+    this._drawCoreCard("core_fireball", startX, cardY, cardW, cardH, {
+      icon: "\u{1F525}",
+      name: "Fireball",
+      accent: "#f97316",
+      desc: "Throw a fireball that damages every enemy caught in its blast radius. 40 second cooldown.",
+      bullets: ["Cast with [V] or the topbar button", "Unlocks Wildfire, Big Blast,", "Shrapnel & Quick Cast"],
+    });
+    this._drawCoreCard("core_vitality", startX + cardW + gap, cardY, cardW, cardH, {
+      icon: "\u2764",
+      name: "Hardened Vitality",
+      accent: "#ef4444",
+      desc: "Permanently doubles your starting lives, letting you shrug off far more leaks.",
+      bullets: ["Always-on, no cooldown", "Unlocks Regeneration, Fortress,", "Last Stand & Vital Surge"],
+    });
+
+    ctx.restore();
+  }
+
+  _drawCoreCard(id, x, y, w, h, info) {
+    const ctx = this.ctx;
+    const btn = this._button(id, x, y, w, h);
+    const hovered = this.mouse.inCanvas && pointInRect(this.mouse.x, this.mouse.y, btn.x, btn.y, btn.w, btn.h);
+    ctx.save();
+    ctx.fillStyle = hovered ? hexToRgba(info.accent, 0.22) : "rgba(15,20,26,0.78)";
+    roundRect(ctx, x, y, w, h, 16);
+    ctx.fill();
+    ctx.strokeStyle = hovered ? info.accent : "rgba(255,255,255,0.2)";
+    ctx.lineWidth = hovered ? 3 : 1.5;
+    roundRect(ctx, x, y, w, h, 16);
+    ctx.stroke();
+
+    ctx.textAlign = "center";
+    ctx.font = "58px Segoe UI, Arial";
+    ctx.fillText(info.icon, x + w / 2, y + 92);
+
+    ctx.fillStyle = info.accent;
+    ctx.font = "bold 23px Segoe UI, Arial";
+    ctx.fillText(info.name, x + w / 2, y + 132);
+
+    ctx.fillStyle = "#e2e8f0";
+    ctx.font = "13px Segoe UI, Arial";
+    wrapText(ctx, info.desc, x + w / 2, y + 168, w - 56, 19);
+
+    ctx.textAlign = "left";
+    ctx.font = "12px Segoe UI, Arial";
+    let by = y + 240;
+    for (const b of info.bullets) {
+      ctx.fillStyle = info.accent;
+      ctx.fillText("\u2022", x + 34, by);
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText(b, x + 50, by);
+      by += 24;
+    }
+
+    ctx.textAlign = "center";
+    const selectY = y + h - 58;
+    ctx.fillStyle = hovered ? info.accent : hexToRgba(info.accent, 0.55);
+    roundRect(ctx, x + 40, selectY, w - 80, 38, 8);
+    ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.font = "bold 14px Segoe UI, Arial";
+    ctx.fillText("CHOOSE", x + w / 2, selectY + 19 + 5);
+    ctx.restore();
+  }
+
+  // -------------------------------------------------------------------
+  // Skill Tree screen — a wide, branching constellation of nodes (in the
+  // spirit of Entry Point's perk tree): a root, two core-ability branches,
+  // and two generic stat "wings" flanking the sides.
+  // -------------------------------------------------------------------
+  _drawSkillTree() {
+    const ctx = this.ctx;
+    ctx.save();
+    this._drawMenuBackground(ctx, this.time);
+
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#facc15";
+    ctx.font = "bold 28px Georgia, 'Segoe UI', Arial";
+    ctx.shadowColor = "rgba(250,204,21,0.5)";
+    ctx.shadowBlur = 16;
+    ctx.fillText("SKILL TREE", CANVAS_W / 2, 42);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "12px Segoe UI, Arial";
+    ctx.fillText(
+      `Level ${PROGRESSION.level}  \u2022  ${PROGRESSION.availablePoints} point${PROGRESSION.availablePoints === 1 ? "" : "s"} available  \u2022  ${PROGRESSION.spentPoints}/${PROGRESSION.totalSkillPoints} spent`,
+      CANVAS_W / 2,
+      62
+    );
+
+    const backBtn = this._button("skilltree_back", 20, 16, 90, 34);
+    this._navButton(backBtn, "\u2190 Back", "#64748b");
+    const respecBtn = this._button("skilltree_respec", CANVAS_W - 20 - 140, 16, 140, 34);
+    this._navButton(respecBtn, "\u21BB Respec All", "#ef4444");
+
+    // Connector lines (drawn before nodes so circles sit on top of them)
+    ctx.lineWidth = 3;
+    for (const node of SKILL_NODES) {
+      if (!node.prereq) continue;
+      const parent = SKILL_NODES_BY_ID[node.prereq];
+      const owned = PROGRESSION.isOwned(node.id);
+      ctx.strokeStyle = owned ? hexToRgba(this._nodeAccent(node), 0.75) : "rgba(255,255,255,0.14)";
+      ctx.beginPath();
+      ctx.moveTo(parent.x, parent.y);
+      ctx.lineTo(node.x, node.y);
+      ctx.stroke();
+    }
+
+    this.hoverSkillNode = null;
+    if (this.mouse.inCanvas) {
+      for (const node of SKILL_NODES) {
+        const r = node.type === "root" ? 24 : 27;
+        if (dist(this.mouse.x, this.mouse.y, node.x, node.y) <= r) this.hoverSkillNode = node;
+      }
+    }
+
+    for (const node of SKILL_NODES) this._drawSkillNode(node);
+    if (this.hoverSkillNode) this._drawSkillTooltip(this.hoverSkillNode);
+
+    // Legend
+    ctx.textAlign = "left";
+    ctx.font = "10px Segoe UI, Arial";
+    ctx.fillStyle = "#64748b";
+    ctx.fillText("\u2726 Root   \u{1F525}/\u2764 Core (pick one)   Left/Right wings: permanent stat bonuses   Center branches: ability upgrades (need matching core)", 20, CANVAS_H - 14);
+
+    ctx.restore();
+  }
+
+  _navButton(btn, label, color) {
+    const ctx = this.ctx;
+    const hovered = this.mouse.inCanvas && pointInRect(this.mouse.x, this.mouse.y, btn.x, btn.y, btn.w, btn.h);
+    ctx.save();
+    ctx.fillStyle = hovered ? hexToRgba(color, 0.32) : "rgba(255,255,255,0.06)";
+    roundRect(ctx, btn.x, btn.y, btn.w, btn.h, 7);
+    ctx.fill();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5;
+    roundRect(ctx, btn.x, btn.y, btn.w, btn.h, 7);
+    ctx.stroke();
+    ctx.fillStyle = "#f1f5f9";
+    ctx.font = "bold 12px Segoe UI, Arial";
+    ctx.textAlign = "center";
+    ctx.fillText(label, btn.x + btn.w / 2, btn.y + btn.h / 2 + 1);
+    ctx.restore();
+  }
+
+  _nodeAccent(node) {
+    if (node.type === "root") return "#facc15";
+    if (node.type === "core") return node.core === "fireball" ? "#f97316" : "#ef4444";
+    if (node.type === "secondary") return node.requiresCore === "fireball" ? "#fb923c" : "#f87171";
+    return node.id.startsWith("eco") ? "#4ade80" : "#38bdf8";
+  }
+
+  _drawSkillNode(node) {
+    const ctx = this.ctx;
+    const r = node.type === "root" ? 24 : 27;
+    const owned = PROGRESSION.isOwned(node.id);
+    const purchasable = PROGRESSION.canPurchase(node.id);
+    const accent = this._nodeAccent(node);
+    this._button("node_" + node.id, node.x - r, node.y - r, r * 2, r * 2);
+
+    const pulse = purchasable && !owned ? 0.6 + 0.4 * Math.sin(this.time * 4) : 0;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(node.x, node.y, r, 0, TAU);
+    if (owned) ctx.fillStyle = hexToRgba(accent, 0.92);
+    else if (purchasable) ctx.fillStyle = "rgba(20,24,32,0.92)";
+    else ctx.fillStyle = "rgba(15,18,24,0.7)";
+    ctx.fill();
+
+    ctx.lineWidth = owned ? 3 : purchasable ? 2.5 : 1.5;
+    ctx.strokeStyle = owned ? "#ffffff" : purchasable ? hexToRgba(accent, 0.7 + pulse * 0.3) : "rgba(255,255,255,0.15)";
+    if (purchasable && !owned) {
+      ctx.shadowColor = accent;
+      ctx.shadowBlur = 10 + pulse * 10;
+    }
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    ctx.globalAlpha = owned ? 1 : purchasable ? 0.95 : 0.5;
+    ctx.font = `${Math.round(r * 0.95)}px Segoe UI, Arial`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = owned ? "#0b0f1a" : "#e2e8f0";
+    ctx.fillText(node.icon, node.x, node.y + 1);
+    ctx.globalAlpha = 1;
+    ctx.textBaseline = "alphabetic";
+    ctx.restore();
+
+    if (owned) {
+      ctx.save();
+      ctx.fillStyle = "#4ade80";
+      ctx.beginPath();
+      ctx.arc(node.x + r * 0.72, node.y - r * 0.72, 9, 0, TAU);
+      ctx.fill();
+      ctx.fillStyle = "#052e16";
+      ctx.font = "bold 11px Segoe UI, Arial";
+      ctx.textAlign = "center";
+      ctx.fillText("\u2713", node.x + r * 0.72, node.y - r * 0.72 + 4);
+      ctx.restore();
+    } else if (node.cost > 0) {
+      ctx.save();
+      ctx.fillStyle = purchasable ? "#facc15" : "#475569";
+      ctx.beginPath();
+      ctx.arc(node.x + r * 0.72, node.y - r * 0.72, 10, 0, TAU);
+      ctx.fill();
+      ctx.fillStyle = "#1c1530";
+      ctx.font = "bold 10px Segoe UI, Arial";
+      ctx.textAlign = "center";
+      ctx.fillText(String(node.cost), node.x + r * 0.72, node.y - r * 0.72 + 4);
+      ctx.restore();
+    }
+
+    ctx.save();
+    ctx.fillStyle = owned ? accent : "#cbd5e1";
+    ctx.font = "bold 11px Segoe UI, Arial";
+    ctx.textAlign = "center";
+    ctx.fillText(node.name, node.x, node.y + r + 15);
+    ctx.restore();
+  }
+
+  _drawSkillTooltip(node) {
+    const ctx = this.ctx;
+    const owned = PROGRESSION.isOwned(node.id);
+    const accent = this._nodeAccent(node);
+    const pw = 250;
+
+    ctx.font = "11px Segoe UI, Arial";
+    const words = node.desc.split(" ");
+    let line = "";
+    const descLines = [];
+    for (const w of words) {
+      const test = line + w + " ";
+      if (ctx.measureText(test).width > pw - 24 && line) {
+        descLines.push(line.trim());
+        line = w + " ";
+      } else {
+        line = test;
+      }
+    }
+    if (line) descLines.push(line.trim());
+
+    const headerH = 38;
+    const rowH = 15;
+    const ph = headerH + descLines.length * rowH + 24;
+    let px = clamp(node.x - pw / 2, 10, CANVAS_W - pw - 10);
+    let py = node.y + 42;
+    if (py + ph > CANVAS_H - 10) py = node.y - 42 - ph;
+
+    ctx.save();
+    ctx.fillStyle = "rgba(10,14,20,0.96)";
+    roundRect(ctx, px, py, pw, ph, 8);
+    ctx.fill();
+    ctx.strokeStyle = hexToRgba(accent, 0.8);
+    ctx.lineWidth = 1.5;
+    roundRect(ctx, px, py, pw, ph, 8);
+    ctx.stroke();
+
+    ctx.textAlign = "left";
+    ctx.fillStyle = accent;
+    ctx.font = "bold 13px Segoe UI, Arial";
+    ctx.fillText(node.name, px + 12, py + 19);
+
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "10px Segoe UI, Arial";
+    const typeLabel = node.type === "root" ? "Origin" : node.type === "core" ? "Core Ability" : node.type === "secondary" ? "Secondary \u2014 Ability" : "Tertiary \u2014 Stat";
+    ctx.fillText(typeLabel + (node.cost ? `  \u2022  Cost: ${node.cost} pt${node.cost > 1 ? "s" : ""}` : ""), px + 12, py + 32);
+
+    ctx.fillStyle = "#e5e7eb";
+    ctx.font = "11px Segoe UI, Arial";
+    let ly = py + headerH + 10;
+    for (const l of descLines) {
+      ctx.fillText(l, px + 12, ly);
+      ly += rowH;
+    }
+
+    if (owned) {
+      ctx.fillStyle = "#4ade80";
+      ctx.font = "bold 10px Segoe UI, Arial";
+      ctx.fillText("\u2713 Unlocked", px + 12, ly + 4);
+    } else if (node.type === "secondary" && node.requiresCore && PROGRESSION.coreAbility !== node.requiresCore) {
+      ctx.fillStyle = "#f87171";
+      ctx.font = "10px Segoe UI, Arial";
+      ctx.fillText(`Requires the ${node.requiresCore === "fireball" ? "Fireball" : "Hardened Vitality"} core`, px + 12, ly + 4);
+    } else if (node.type === "core" && PROGRESSION.coreAbility && PROGRESSION.coreAbility !== node.core) {
+      ctx.fillStyle = "#f87171";
+      ctx.font = "10px Segoe UI, Arial";
+      ctx.fillText("Locked \u2014 you already chose the other path", px + 12, ly + 4);
+    } else if (node.prereq && !PROGRESSION.isOwned(node.prereq)) {
+      ctx.fillStyle = "#f87171";
+      ctx.font = "10px Segoe UI, Arial";
+      ctx.fillText(`Requires ${SKILL_NODES_BY_ID[node.prereq].name} first`, px + 12, ly + 4);
+    }
+    ctx.restore();
+  }
+
+  // -------------------------------------------------------------------
+  // Bestiary / Enemy Index — every enemy type ever encountered, with a
+  // permanent kill counter, description, and base stats.
+  // -------------------------------------------------------------------
+  _drawBestiary() {
+    const ctx = this.ctx;
+    ctx.save();
+    this._drawMenuBackground(ctx, this.time);
+
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#38bdf8";
+    ctx.font = "bold 28px Georgia, 'Segoe UI', Arial";
+    ctx.shadowColor = "rgba(56,189,248,0.5)";
+    ctx.shadowBlur = 16;
+    ctx.fillText("ENEMY INDEX", CANVAS_W / 2, 42);
+    ctx.shadowBlur = 0;
+    const totalKills = Object.values(BESTIARY.counts).reduce((s, n) => s + n, 0);
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "12px Segoe UI, Arial";
+    ctx.fillText(`${totalKills} total kills recorded across all your runs`, CANVAS_W / 2, 62);
+
+    const backBtn = this._button("bestiary_back", 20, 16, 90, 34);
+    this._navButton(backBtn, "\u2190 Back", "#64748b");
+
+    const keys = Object.keys(ENEMY_TYPES);
+    const cols = 4;
+    const cardW = 288, cardH = 130, gapX = 18, gapY = 14;
+    const startX = CANVAS_W / 2 - (cols * cardW + (cols - 1) * gapX) / 2;
+    const startY = 82;
+
+    keys.forEach((key, i) => {
+      const def = ENEMY_TYPES[key];
+      const col = i % cols;
+      const row = Math.floor(i / cols);
+      const x = startX + col * (cardW + gapX);
+      const y = startY + row * (cardH + gapY);
+      const kills = BESTIARY.getCount(key);
+      const discovered = kills > 0;
+
+      ctx.save();
+      ctx.fillStyle = discovered ? "rgba(15,20,26,0.82)" : "rgba(10,12,16,0.55)";
+      roundRect(ctx, x, y, cardW, cardH, 10);
+      ctx.fill();
+      ctx.strokeStyle = discovered ? hexToRgba(def.color, 0.6) : "rgba(255,255,255,0.08)";
+      ctx.lineWidth = 1.5;
+      roundRect(ctx, x, y, cardW, cardH, 10);
+      ctx.stroke();
+
+      ctx.save();
+      ctx.translate(x + 28, y + 30);
+      ctx.globalAlpha = discovered ? 1 : 0.3;
+      ctx.fillStyle = def.dark;
+      ctx.beginPath();
+      ctx.arc(0, 0, 18, 0, TAU);
+      ctx.fill();
+      ctx.fillStyle = def.color;
+      ctx.beginPath();
+      ctx.arc(0, 0, 14, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+
+      ctx.textAlign = "left";
+      if (discovered) {
+        ctx.fillStyle = def.color;
+        ctx.font = "bold 13px Segoe UI, Arial";
+        ctx.fillText(def.name, x + 52, y + 22);
+        if (def.isSpecialBoss) {
+          ctx.fillStyle = "#f43f5e";
+          ctx.font = "9px Segoe UI, Arial";
+          ctx.fillText("SPECIAL BOSS", x + 52, y + 34);
+        }
+        ctx.textAlign = "right";
+        ctx.fillStyle = "#facc15";
+        ctx.font = "bold 11px Segoe UI, Arial";
+        ctx.fillText(`${kills} killed`, x + cardW - 12, y + 22);
+        ctx.textAlign = "left";
+
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "10px Segoe UI, Arial";
+        wrapText(ctx, def.desc, x + 14, y + 58, cardW - 28, 13);
+
+        ctx.fillStyle = "#cbd5e1";
+        ctx.font = "10px Segoe UI, Arial";
+        const bits = [`HP ${def.hp}`, `Spd ${def.speed}`];
+        if (def.armorMax) bits.push(`Armor ${def.armorMax}`);
+        bits.push(`${def.reward}g`);
+        ctx.fillText(bits.join("   "), x + 14, y + cardH - 14);
+      } else {
+        ctx.fillStyle = "#4b5768";
+        ctx.font = "bold 13px Segoe UI, Arial";
+        ctx.fillText("???", x + 52, y + 22);
+        ctx.font = "10px Segoe UI, Arial";
+        ctx.fillText("Not yet encountered.", x + 14, y + 58);
+      }
+      ctx.restore();
+    });
+
+    ctx.restore();
+  }
+
   _drawGameOver() {
     const ctx = this.ctx;
     ctx.save();
@@ -2592,6 +3509,21 @@ class Game {
       waveActive: this.waveActive,
       nextWaveTimer: Number(this.nextWaveTimer.toFixed(2)),
       placingType: this.placingType,
+      abilityTargeting: this.abilityTargeting,
+      fireballCooldown: Number(this.fireballCooldown.toFixed(2)),
+      returningRetreaters: this.returningRetreaters,
+      lastStandActive: this.lastStandActive,
+      progression: {
+        level: PROGRESSION.level,
+        totalXP: PROGRESSION.totalXP,
+        xpIntoLevel: PROGRESSION.xpIntoLevel,
+        xpForNext: PROGRESSION.xpForNext,
+        availablePoints: PROGRESSION.availablePoints,
+        totalSkillPoints: PROGRESSION.totalSkillPoints,
+        coreAbility: PROGRESSION.coreAbility,
+        purchased: Array.from(PROGRESSION.purchased),
+      },
+      bestiary: Object.assign({}, BESTIARY.counts),
       selectedTower: this.selectedTower
         ? { id: this.selectedTower.id, type: this.selectedTower.type, level: this.selectedTower.level, x: this.selectedTower.x, y: this.selectedTower.y, targetMode: this.selectedTower.targetMode, stats: this.selectedTower.stats() }
         : null,
@@ -2619,10 +3551,15 @@ class Game {
         frozen: e.freezeTimer > 0,
         slowed: e.slowTimer > 0,
         poisoned: e.poisonTimer > 0,
+        armorHp: Math.round(e.armorHp),
+        armorMax: e.armorMax,
+        armorBroken: e.armorBroken,
+        retreating: e.retreating,
       })),
       enemyCount: this.enemies.length,
       hoverEnemy: this.hoverEnemy ? { id: this.hoverEnemy.id, type: this.hoverEnemy.type } : null,
       poisonPoolCount: this.poisonPools.length,
+      firePatchCount: this.firePatches.length,
       buttons: Object.fromEntries(Object.entries(this.buttons).map(([k, v]) => [k, { x: Math.round(v.x), y: Math.round(v.y), w: v.w, h: v.h }])),
     };
     return JSON.stringify(payload);
