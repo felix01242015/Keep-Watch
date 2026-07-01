@@ -219,6 +219,87 @@ class Enemy {
 }
 
 // ---------------------------------------------------------------------------
+// Deflector — a captured Retreating Enemy fighting FOR the player. Spawned
+// by the Negotiator ultimate at the far (exit) end of the path, it marches
+// backward toward the entrance, brawling with any hostile enemy it comes
+// within melee range of. It deals real damage through the normal combat
+// pipeline (so kills still pay out gold/XP/bestiary like any other kill)
+// and takes matching return damage until it either falls or reaches home.
+// ---------------------------------------------------------------------------
+class Deflector {
+  constructor(path, pathLength, waveNum) {
+    this.id = nextId();
+    this.path = path;
+    this.pathLength = pathLength;
+    this.progress = pathLength;
+    const p0 = pointAtDistance(path, this.progress);
+    this.x = p0.x;
+    this.y = p0.y;
+    this.angle = p0.angle + Math.PI;
+    this.maxHp = 190 + waveNum * 13;
+    this.hp = this.maxHp;
+    this.damage = 24 + waveNum * 1.8;
+    this.attackRange = 46;
+    this.attackInterval = 0.5;
+    this.attackCooldown = 0;
+    this.speed = 50;
+    this.radius = 16;
+    this.dead = false;
+    this.reachedHome = false;
+    this.hitFlash = 0;
+    this.wobble = Math.random() * TAU;
+    this.engaged = false;
+  }
+
+  update(dt, game) {
+    if (this.dead || this.reachedHome) return;
+    this.wobble += dt * 6;
+    if (this.hitFlash > 0) this.hitFlash -= dt;
+    if (this.attackCooldown > 0) this.attackCooldown -= dt;
+
+    let target = null;
+    let bestD = this.attackRange;
+    for (const e of game.enemies) {
+      if (e.dead || e.reachedEnd) continue;
+      const d = dist(this.x, this.y, e.x, e.y);
+      if (d <= bestD) {
+        bestD = d;
+        target = e;
+      }
+    }
+
+    this.engaged = !!target;
+    if (target) {
+      if (this.attackCooldown <= 0) {
+        this.attackCooldown = this.attackInterval;
+        game.damageEnemy(target, this.damage, this, 0);
+        game.spawnHitParticles(target.x, target.y, "#4ade80");
+      }
+      // Return damage scales off the foe's own power so tougher enemies
+      // are a genuinely bigger threat to fight through, not a free kill.
+      this.hp -= Math.max(3, target.maxHp * 0.016) * dt;
+      if (this.hp <= 0) {
+        this.hp = 0;
+        this.dead = true;
+        game.spawnDeflectorFallen(this);
+      }
+      return;
+    }
+
+    this.progress -= this.speed * dt;
+    if (this.progress <= 0) {
+      this.progress = 0;
+      this.reachedHome = true;
+      game.spawnDeflectorHome(this);
+    }
+    const p = pointAtDistance(this.path, this.progress);
+    this.x = p.x;
+    this.y = p.y;
+    this.angle = p.angle + Math.PI;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Tower
 // ---------------------------------------------------------------------------
 const TARGET_MODES = ["first", "close", "strong", "weak"];

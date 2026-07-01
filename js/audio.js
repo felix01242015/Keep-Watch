@@ -169,5 +169,9 @@ const SFX = (() => {
     retreat() {
       tone({ freq: 700, slideTo: 300, dur: 0.16, type: "sawtooth", vol: 0.16 });
     },
+    catchEnemy() {
+      tone({ freq: 500, slideTo: 900, dur: 0.1, type: "sine", vol: 0.2 });
+      tone({ freq: 900, slideTo: 1300, dur: 0.14, type: "sine", vol: 0.18, delay: 0.09 });
+    },
   };
 })();

@@ -10,7 +10,11 @@ Follow-up prompt 4: Make it so upgrading towers give them special abilities (onl
 
 Follow-up prompt 5: add leveling syystem: Every kill you get XP (permanet stored using localstorage) and theres a skill tree unlocking Powers, make the skill tree as feature-rich, beTIFUL as possible, With 2 Core Abilities (You can Pick ONE when you join the game for the first time): Fireball (allows you to throw an fireball that damages anyone in range with a 40s cooldown), Hardened Vitality: (you get double health). So how it works is it has two types beside the primary ones: Secondary (adds abilities for example Fireball leaves fire) and thirdary which are just stat increases. make the skill tree layout similar to roblox entry point layout. add QoL. And Rework the armor system: Armor is now an secondary health bar, which can be pierced using sniper and stuff. This armor can break obviously. But in exchange for balance make all armored units health 20% less. Also Add the Retreating Enemy which is HEAVILIY armored, however on armor break will try to run away back to the entrance (unless the exit is more near). If they do that, they will return next wave. This. can stack infinitly. Add an Index Which shows every enemy youve ever killed, how many of them you killed, and what they do and their stats. Got it? Dont forget anything!
 
-## Status: Complete and verified (six passes)
+Follow-up prompt 5b: erm what did i say bout overlap (menu-screen level/XP progress display was visually colliding with the bar above it — fixed by splitting it into three clearly-separated rows).
+
+Follow-up prompt 6: Just to make sure: Higher diffuculty= more XP. And also add the Ultimate Skill, unlocked after unlocking everything before it. It allows you to "Catch" Retreating enemies instead of killing them (with special annimation). Which will then come back next round from the end as deflectors (shown visually and when hovering over them) they fight for you until they die. Add an Progress reset button, settings and finally: Make sure no bugs and overlap adn add highscore for each difficulty. I trust you with this. The Skill should be Called "Negotiator"
+
+## Status: Complete and verified (seven passes)
 
 ## Pass 5 additions (this session)
 
@@ -557,6 +561,86 @@ game (no build step, no dependencies). Pushed to its own GitHub repo (named
     `getBoundingClientRect()` for every click.
 - `node --check` on all 3 edited JS files; no linter errors reported.
 
+## Pass 6 additions (this session)
+
+1. **Difficulty-scaled XP** (`js/data.js`, `js/game.js`): each `DIFFICULTIES`
+   entry gained an `xpMult` (Easy 0.75x, Normal 1x, Hard 1.5x). `startGame`
+   stashes it as `game.difficultyXpMult`, and every XP award in `_simTick`
+   multiplies through it — so, per the user's ask, pushing a harder
+   difficulty is unambiguously the faster way to level up, on top of the
+   tougher enemies already paying more gold.
+2. **Per-difficulty high scores** (`js/game.js`): `highScore` (single number)
+   became `highScores` (an object keyed by difficulty id), persisted under
+   its own `localStorage` key with a one-time migration path that seeds the
+   old single score into `"normal"` if present. `gameOver()` now compares
+   against the score for whichever difficulty was just played and sets
+   `isNewHighScore` when beaten; `_drawGameOver()` shows that difficulty's
+   best plus a "★ NEW HIGH SCORE! ★" banner, and the main-menu footer lists
+   all three difficulties' scores at once with the selected one highlighted.
+3. **"Negotiator" ultimate skill node** (`js/progression.js`): a new `type:
+   "ultimate"` tier sitting above the whole tree. `Progression.
+   requirementsFor(node)` computes its gate dynamically — every secondary
+   node for whichever core is active, plus both full tertiary wings — so
+   `canPurchase` only allows it once literally everything else reachable is
+   owned. Drawn larger and gold-accented (`_skillNodeRadius`, `_nodeAccent`)
+   with dashed connector lines fanning out to both wings and the owned core,
+   and its tooltip lists exactly how many secondary/tertiary nodes are still
+   missing when locked.
+4. **Catch → Deflector pipeline** (`js/game.js`, `js/entities.js`):
+   - With Negotiator owned, a fleeing Retreating Enemy renders with an
+     extra gold glow and a "click to catch!" label; clicking it in
+     `handleClick` calls `game.catchEnemy(enemy)` instead of letting it
+     die/despawn — this flags it `caught`, removes it from play with a
+     starburst capture animation (`spawnCatchBurst`) and its own two-tone
+     rising sound cue (`SFX.catchEnemy`), and increments
+     `game.pendingDeflectors` instead of counting as a leak or a kill.
+   - `startNextWave()` spawns one new `Deflector` per pending catch at the
+     *far end* of the path (the exit), announced with a floating "Deflectors
+     join the fight!" banner positioned safely below the main wave banner.
+   - `Deflector` (new class in `entities.js`) walks backward toward the
+     entrance every tick it isn't fighting; the moment a hostile enemy comes
+     within melee range it locks on (`engaged = true`), trades real damage
+     through `game.damageEnemy` (so kills still pay normal gold/XP/bestiary
+     credit) and takes return damage scaled off the foe's own max HP, until
+     it either falls (`spawnDeflectorFallen`) or reaches home
+     (`spawnDeflectorHome`).
+   - Rendered as a green pentagon ally with a shield glyph, a green health
+     bar, and an "engaged!" label while fighting; hovering one shows a
+     dedicated tooltip with its HP/damage and current engagement state.
+5. **Settings screen** (`js/game.js`, new `"settings"` game state): mute
+   toggle, and three independent danger buttons — reset skill
+   progress/XP (`PROGRESSION.hardReset()`), reset the Enemy Index
+   (`BESTIARY.hardReset()`), and reset high scores (`game.resetHighScores()`)
+   — each gated behind a `_confirmAction` two-click "are you sure?" flow so
+   a single stray click can never wipe a save. Reachable from a new third
+   menu-nav button; the row (`SKILL TREE` / `ENEMY INDEX` / `SETTINGS`) was
+   re-measured end-to-end so all three fit without crowding or overlap.
+6. **Bug/overlap hardening this pass:**
+   - Fixed a `totalW` variable collision in `_drawMenu()` (introduced while
+     adding the high-score footer line) that threw a `SyntaxError` and broke
+     the whole file — caught immediately by `node test_logic.js`.
+   - Fixed the new "Deflectors join the fight!" floating text overlapping
+     the wave-start banner by moving it to its own line beneath it.
+   - Fixed a subtle test/engine gotcha: manually placing an enemy via
+     `x`/`y` after construction gets silently overwritten by `Enemy.update()`
+     recomputing position from `progress` — worked around (in tests) by
+     setting `startProgress` directly and zeroing `baseSpeed`, matching the
+     existing documented gotcha from Pass 5.
+7. **Testing:** `test_logic.js` gained full coverage for all of the above —
+   difficulty XP multipliers, high-score persistence/migration/reset,
+   Negotiator's dynamic requirement gating and purchase logic, the full
+   catch → pending → spawn → combat → payout Deflector lifecycle (including
+   confirming a Deflector's kill still credits the Bestiary), and the
+   Settings screen's mute toggle plus all three confirm-gated resets — plus
+   new `render()` smoke tests for a live Deflector + catchable Retreating
+   Enemy on the field, the ultimate node in the skill tree, and the Settings
+   screen itself. Followed up with a live Playwright pass (temporary
+   `/tmp/pw_smoke2.cjs`, run then discarded) against `python3 -m http.server`
+   to visually confirm the gold catch glow, the capture animation, a
+   Deflector actively engaged in combat, the settings screen's confirm
+   flow, and the per-difficulty high-score footer, with zero console errors
+   and no visual overlap.
+
 ## Known limitations / ideas for a future pass
 
 - Skill tree respec is all-or-nothing (`Respec All`) — there's no way to
@@ -577,8 +661,8 @@ game (no build step, no dependencies). Pushed to its own GitHub repo (named
 - Enemy mixes are weighted-random per wave; no per-wave hand-authored
   "scripted" waves (e.g. a themed all-splitter wave) yet.
 - No mobile/touch input handling (mouse-only).
-- No in-progress run save — only the high score persists, and it isn't
-  tracked per-map/difficulty separately (one global high score).
+- No in-progress run save — only high scores persist between sessions (now
+  tracked per-difficulty, but still not per-map).
 - Tower weapon sprites originate their projectiles from the tower's center
   rather than the visual barrel tip — a minor cosmetic mismatch, most
   noticeable on the longer level-3 sniper barrel.
@@ -609,3 +693,14 @@ game (no build step, no dependencies). Pushed to its own GitHub repo (named
   until the next `update()` call — pass the desired `startProgress` to the
   constructor instead (or pause the game / skip calling `update()`) when
   you need a stable hand-placed position.
+- A Deflector always targets the single nearest hostile enemy in melee
+  range and fights it to the death (or until it dies first) — it can't be
+  overwhelmed/focused by multiple attackers simultaneously beyond whatever
+  the normal path funnel already causes, and there's no way to have more
+  than one Deflector gang up on the same target on purpose.
+- The Negotiator catch prompt only appears for enemies that are actively
+  fleeing (post armor-break); there's no way to catch a Retreating Enemy
+  before its armor has broken.
+- Settings resets are independent and one-directional — there's no "undo"
+  or export/backup of progression, bestiary, or high-score data before
+  wiping it, beyond the confirm-click safety net.

@@ -65,6 +65,13 @@ const SKILL_NODES = [
     desc: "+10% tower fire rate, globally.", stat: "fireRateMult", amount: 0.10 },
   { id: "cmb4", name: "Iron Will", type: "tertiary", cost: 2, prereq: "cmb3", x: 1225, y: 370, icon: "\u{1F5A4}",
     desc: "+3 starting lives, flat.", stat: "livesFlat", amount: 3 },
+
+  // ---- Ultimate: the tree's true capstone. No single `prereq` — it's
+  // gated on owning EVERY secondary node of your core plus BOTH tertiary
+  // wings in full (see Progression.requirementsFor), so it's only ever
+  // reachable once the rest of the tree is completely filled in. ----
+  { id: "negotiator", name: "Negotiator", type: "ultimate", cost: 3, prereq: null, x: 640, y: 190, icon: "\u{1F91D}",
+    desc: "Mastery of the Keep's defenses. Retreating enemies can now be caught — click one while it's fleeing to capture it instead of letting it escape or die. Captured enemies return next wave from the far end as loyal Deflectors, fighting for you until they fall." },
 ];
 const SKILL_NODES_BY_ID = {};
 for (const n of SKILL_NODES) SKILL_NODES_BY_ID[n.id] = n;
@@ -139,12 +146,27 @@ class Progression {
     return this.purchased.has(id);
   }
 
+  // The full set of node ids an "ultimate" node requires to be owned before
+  // it can be purchased — every secondary node for whichever core you
+  // picked, plus both tertiary wings in their entirety. Dynamic (reads
+  // SKILL_NODES directly) so it stays correct if the tree ever grows.
+  requirementsFor(node) {
+    if (!node || node.type !== "ultimate") return [];
+    if (!this.coreAbility) return SKILL_NODES.filter((n) => n.type === "secondary" || n.type === "tertiary").map((n) => n.id);
+    return SKILL_NODES.filter((n) => (n.type === "secondary" && n.requiresCore === this.coreAbility) || n.type === "tertiary").map((n) => n.id);
+  }
+
   canPurchase(id) {
     const node = SKILL_NODES_BY_ID[id];
     if (!node || node.type === "root") return false;
     if (this.isOwned(id)) return false;
     if (node.type === "core") {
       return this.coreAbility === null;
+    }
+    if (node.type === "ultimate") {
+      if (!this.coreAbility) return false;
+      if (!this.requirementsFor(node).every((rid) => this.isOwned(rid))) return false;
+      return this.availablePoints >= node.cost;
     }
     if (node.requiresCore && this.coreAbility !== node.requiresCore) return false;
     if (node.prereq && !this.isOwned(node.prereq)) return false;
@@ -245,6 +267,17 @@ class Bestiary {
   }
   getCount(typeKey) {
     return this.counts[typeKey] || 0;
+  }
+
+  // Wipes every recorded kill — used by the Settings screen's "Reset Enemy
+  // Index" danger button.
+  hardReset() {
+    this.counts = {};
+    try {
+      localStorage.setItem("td_bestiary", "{}");
+    } catch (e) {
+      /* ignore storage errors */
+    }
   }
 }
 

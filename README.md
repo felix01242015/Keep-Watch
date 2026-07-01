@@ -43,11 +43,20 @@ http.server` from inside this folder, then visit `http://localhost:8000`).
    pulses red when you're down to your last few. Losing all your lives ends
    the run — your best score is saved locally, and your last-chosen map,
    difficulty, and mute setting are remembered for next time.
-7. Every kill earns permanent **XP** — level up to earn skill points and
-   spend them in the **Skill Tree** (menu button) for lasting account-wide
-   power. Cast your core ability with `V` or the topbar button once you've
-   picked Fireball. Check the **Enemy Index** (menu button) any time to see
-   every enemy you've ever killed, how many, and what makes them tick.
+7. Every kill earns permanent **XP** (harder difficulties pay out more) —
+   level up to earn skill points and spend them in the **Skill Tree** (menu
+   button) for lasting account-wide power. Cast your core ability with `V`
+   or the topbar button once you've picked Fireball. Check the **Enemy
+   Index** (menu button) any time to see every enemy you've ever killed, how
+   many, and what makes them tick. Once you've filled in the *entire* rest
+   of the tree, an **ultimate node — Negotiator** — unlocks: it lets you
+   click a fleeing Retreating Enemy to **catch** it instead of killing it,
+   turning it into a **Deflector** ally that fights for you next wave (see
+   **Progression** below).
+8. Open **Settings** (menu button) any time to mute/unmute, or to wipe your
+   skill progress, enemy index, or high scores if you ever want a clean
+   slate — every destructive action requires a confirming second click, so
+   nothing gets erased by accident.
 
 ### Controls
 
@@ -65,13 +74,16 @@ http.server` from inside this folder, then visit `http://localhost:8000`).
 | Toggle fullscreen | `F` (`Esc` to exit) |
 | Mute / unmute | Speaker button (remembered next time you play) |
 | Cast core ability (Fireball) | `V` or the topbar ability button, then click a spot on the field |
+| Catch a fleeing Retreating Enemy (needs the Negotiator ultimate) | Click the glowing enemy while it's fleeing |
 
 ## Progression: XP, Leveling & the Skill Tree
 
 Every enemy you kill grants **XP**, permanently saved via `localStorage` —
-it carries over between runs and even between browser sessions. Leveling up
-grants a **skill point** to spend in the **Skill Tree**, opened from the main
-menu or mid-run.
+it carries over between runs and even between browser sessions. **Higher
+difficulty means more XP per kill** (Easy ×0.75, Normal ×1, Hard ×1.5), so
+pushing a harder game is always the better way to climb the tree. Leveling
+up grants a **skill point** to spend in the **Skill Tree**, opened from the
+main menu.
 
 - **Choose Your Power (once, permanently)** — the very first time you start
   a game you pick one of two **Core Abilities**:
@@ -102,6 +114,19 @@ menu or mid-run.
   it does and why it's locked (if it is), a live points-available/spent
   counter, and glowing connector lines that show your build's shape at a
   glance.
+- **🤝 Negotiator — the ultimate node.** Perched above the whole tree, it
+  only unlocks once you own *everything else* — both tertiary wings in
+  full, and every secondary node of whichever core you picked (its tooltip
+  tells you exactly how many nodes you still need). Owning it lets you
+  **click a fleeing Retreating Enemy to catch it** instead of letting it
+  die or escape (complete with a golden capture flash and its own sound
+  cue) — catchable retreaters glow gold and prompt "click to catch!" so
+  they're impossible to miss. Every enemy you catch comes back **next
+  wave, from the far end of the path, as a Deflector**: a green ally that
+  marches back toward the entrance, brawling with (and paying out normal
+  gold/XP for) any hostile enemy it runs into, until it either falls in
+  battle or reaches home. Hover a Deflector for its own tooltip (HP,
+  damage, and whether it's currently engaged).
 
 ## Armor Rework & the Retreating Enemy
 
@@ -230,8 +255,14 @@ discovery.
 - **Procedural sound effects** — every shot, hit, kill, heal, upgrade, sale,
   wave start, and game over has a small synthesized sound generated with the
   Web Audio API (no audio files needed). Fully mutable.
-- **Game-speed control, pause, fullscreen, and a persistent high score**
-  (via `localStorage`).
+- **Game-speed control, pause, fullscreen, and a persistent high score for
+  each difficulty** (via `localStorage`) — the main menu footer shows all
+  three at a glance, with the currently-selected one highlighted, and the
+  game-over screen calls out a fresh **★ NEW HIGH SCORE! ★** the moment you
+  beat one.
+- **A Settings screen** (menu button) — toggle sound, or wipe your skill
+  progress, enemy index, or high scores independently, each gated behind a
+  confirming second click so a stray misclick can never nuke your save.
 - Runs entirely client-side from a single `index.html` — nothing to install.
 
 ## Project Structure
@@ -245,7 +276,7 @@ tower-defense/
     ├── audio.js        Procedural WebAudio sound effects
     ├── progression.js  XP/leveling, skill tree data + Progression class, Bestiary class
     ├── data.js         Tower/enemy definitions, maps, wave generator
-    ├── entities.js     Enemy, Tower, Projectile, Lightning, Particle, FirePatch classes
+    ├── entities.js     Enemy, Tower, Projectile, Lightning, Particle, FirePatch, Deflector classes
     ├── game.js         Game state machine, update loop, rendering, UI, input
     └── main.js         Bootstrap: canvas sizing, animation loop
 ```
@@ -259,8 +290,11 @@ data/logic layer (level scaling, special-ability curves, wave generation,
 boss mechanics) and the higher-level simulation (level-5 ultimate abilities,
 special-boss summon/lifedrain mechanics, poison pools, lane-offset
 separation, the breakable armor pool, the Retreating Enemy's flee/return
-behavior, the full Progression/skill-tree system, the Bestiary, both core
-abilities and all their secondary upgrades, and a full `render()` smoke
+behavior, the full Progression/skill-tree system including the Negotiator
+ultimate's "everything else owned" gating, the catch-a-retreater →
+Deflector ally pipeline and its combat/reward payout, per-difficulty XP and
+high scores, the Settings screen's confirm-gated resets, the Bestiary, both
+core abilities and all their secondary upgrades, and a full `render()` smoke
 test) without needing a browser. Run it with:
 
 ```

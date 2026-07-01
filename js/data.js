@@ -406,8 +406,11 @@ function generateWave(waveNum) {
   return entries;
 }
 
+// `xpMult` scales every kill's XP award — higher difficulty means tougher
+// enemies (via enemyHpMult) AND a meaningfully faster climb up the skill
+// tree, so pushing a harder game is always the better way to level up.
 const DIFFICULTIES = {
-  easy: { label: "Easy", startGold: 220, startLives: 30, enemyHpMult: 0.8 },
-  normal: { label: "Normal", startGold: 160, startLives: 20, enemyHpMult: 1 },
-  hard: { label: "Hard", startGold: 120, startLives: 12, enemyHpMult: 1.35 },
+  easy: { label: "Easy", startGold: 220, startLives: 30, enemyHpMult: 0.8, xpMult: 0.75 },
+  normal: { label: "Normal", startGold: 160, startLives: 20, enemyHpMult: 1, xpMult: 1 },
+  hard: { label: "Hard", startGold: 120, startLives: 12, enemyHpMult: 1.35, xpMult: 1.5 },
 };

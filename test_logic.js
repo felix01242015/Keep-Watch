@@ -77,7 +77,7 @@ const sandbox = {
   SFX: {
     shoot() {}, milestone() {}, waveStart() {}, death() {}, lifeLost() {}, heal() {},
     upgrade() {}, sell() {}, place() {}, error() {}, setMuted() {}, isMuted() { return false; },
-    gameOver() {}, unlock() {}, fireball() {}, levelUp() {}, retreat() {},
+    gameOver() {}, unlock() {}, fireball() {}, levelUp() {}, retreat() {}, catchEnemy() {},
   },
 };
 vm.createContext(sandbox);
@@ -95,7 +95,7 @@ vm.runInContext(
     TOWER_TYPES, TOWER_ORDER, TOWER_HOTKEYS, MAX_LEVEL, towerStatsAtLevel, towerUpgradeCost, towerTotalInvested,
     TOWER_ULTIMATE_NAMES,
     ENEMY_TYPES, SPECIAL_BOSS_ROTATION, generateWave, waveScaling,
-    Enemy, Tower, Projectile, PoisonPool, FirePatch, Game, MAPS, DIFFICULTIES, dist,
+    Enemy, Tower, Projectile, PoisonPool, FirePatch, Deflector, Game, MAPS, DIFFICULTIES, dist,
     PROGRESSION, BESTIARY, SKILL_NODES, SKILL_NODES_BY_ID, xpForKill, xpNeededForLevel, Progression, Bestiary,
   });`,
   sandbox
@@ -105,7 +105,7 @@ const {
   TOWER_TYPES, TOWER_ORDER, TOWER_HOTKEYS, MAX_LEVEL, towerStatsAtLevel, towerUpgradeCost, towerTotalInvested,
   TOWER_ULTIMATE_NAMES,
   ENEMY_TYPES, SPECIAL_BOSS_ROTATION, generateWave, waveScaling,
-  Enemy, Tower, Projectile, PoisonPool, FirePatch, Game,
+  Enemy, Tower, Projectile, PoisonPool, FirePatch, Deflector, Game,
   MAPS, DIFFICULTIES, dist,
   PROGRESSION, BESTIARY, SKILL_NODES, SKILL_NODES_BY_ID, xpForKill, xpNeededForLevel, Progression, Bestiary,
 } = sandbox;
@@ -803,6 +803,257 @@ ok("wave 60 cycles back to warlord (5-boss rotation)", typesInWave(60).includes(
   }
   ok("Vital Surge restores a life on a guaranteed proc", game.lives === before + 1);
 }
+// ---------------------------------------------------------------------------
+// Difficulty-scaled XP: harder difficulties award proportionally more XP.
+// ---------------------------------------------------------------------------
+{
+  PROGRESSION.hardReset();
+  PROGRESSION.purchase("core_fireball"); // startGame() gates on a chosen core first
+  const killOnDifficulty = (difficulty) => {
+    const game = new Game(makeMockCanvas());
+    game.startGame(difficulty, "winding");
+    ok(`difficultyXpMult matches DIFFICULTIES.${difficulty}.xpMult`, approx(game.difficultyXpMult, DIFFICULTIES[difficulty].xpMult));
+    const victim = new Enemy("grunt", 1, 1, 1, 1, game.path, game.pathLength);
+    victim.hp = 0;
+    victim.dead = true;
+    game.enemies = [victim];
+    const before = PROGRESSION.totalXP;
+    game._simTick(1 / 60);
+    return PROGRESSION.totalXP - before;
+  };
+  const easyXP = killOnDifficulty("easy");
+  const normalXP = killOnDifficulty("normal");
+  const hardXP = killOnDifficulty("hard");
+  ok("Hard difficulty grants more XP per kill than Normal", hardXP > normalXP);
+  ok("Normal difficulty grants more XP per kill than Easy", normalXP > easyXP);
+}
+
+// ---------------------------------------------------------------------------
+// Per-difficulty high scores
+// ---------------------------------------------------------------------------
+{
+  const game = new Game(makeMockCanvas());
+  game.resetHighScores();
+  ok("high scores start at zero for every difficulty", game.highScores.easy === 0 && game.highScores.normal === 0 && game.highScores.hard === 0);
+
+  game.startGame("hard", "winding");
+  game.score = 500;
+  game.gameOver();
+  ok("beating a difficulty's high score records it", game.highScores.hard === 500);
+  ok("gameOver() flags a new high score", game.isNewHighScore === true);
+  ok("other difficulties' high scores stay untouched", game.highScores.easy === 0 && game.highScores.normal === 0);
+
+  game.state = "playing";
+  game.score = 100;
+  game.gameOver();
+  ok("a lower score does not overwrite an existing high score", game.highScores.hard === 500);
+  ok("gameOver() does not flag a new high score this time", game.isNewHighScore === false);
+
+  game.resetHighScores();
+  ok("resetHighScores() wipes every difficulty back to zero", game.highScores.hard === 0);
+}
+
+// ---------------------------------------------------------------------------
+// Negotiator ultimate: gated on owning EVERY other node (both tertiary
+// wings + all of the active core's secondaries), regardless of which core.
+// ---------------------------------------------------------------------------
+{
+  PROGRESSION.hardReset();
+  const p = new Progression();
+  p.purchase("core_fireball");
+  let xp = 0;
+  for (let lvl = 1; lvl <= 30; lvl++) xp += xpNeededForLevel(lvl);
+  p.addXP(xp);
+  ok("negotiator cannot be purchased before the rest of the tree is filled in", p.canPurchase("negotiator") === false);
+  for (const id of ["fb_wildfire", "fb_bigblast", "fb_shrapnel", "fb_quickcast", "eco1", "eco2", "eco3", "eco4", "cmb1", "cmb2", "cmb3", "cmb4"]) {
+    ok(`prereq purchase of ${id} succeeds`, p.purchase(id) === true);
+  }
+  ok("negotiator becomes purchasable once everything else is owned", p.canPurchase("negotiator") === true);
+  ok("purchasing negotiator succeeds", p.purchase("negotiator") === true);
+  ok("negotiator is now owned", p.isOwned("negotiator") === true);
+}
+{
+  // The requirement list is core-specific: Vitality's secondaries gate it
+  // instead of Fireball's — it's reachable from either path.
+  PROGRESSION.hardReset();
+  const p = new Progression();
+  p.purchase("core_vitality");
+  let xp = 0;
+  for (let lvl = 1; lvl <= 30; lvl++) xp += xpNeededForLevel(lvl);
+  p.addXP(xp);
+  for (const id of ["vt_regen", "vt_fortress", "vt_laststand", "vt_surge", "eco1", "eco2", "eco3", "eco4", "cmb1", "cmb2", "cmb3", "cmb4"]) p.purchase(id);
+  ok("negotiator is also reachable via the Vitality path", p.canPurchase("negotiator") === true);
+}
+
+// ---------------------------------------------------------------------------
+// Negotiator ability: catching a fleeing Retreating Enemy queues a
+// Deflector for next wave instead of a normal escape or leak.
+// ---------------------------------------------------------------------------
+{
+  PROGRESSION.hardReset();
+  PROGRESSION.purchase("core_fireball");
+  let xp = 0;
+  for (let lvl = 1; lvl <= 30; lvl++) xp += xpNeededForLevel(lvl);
+  PROGRESSION.addXP(xp);
+  for (const id of ["fb_wildfire", "fb_bigblast", "fb_shrapnel", "fb_quickcast", "eco1", "eco2", "eco3", "eco4", "cmb1", "cmb2", "cmb3", "cmb4", "negotiator"]) PROGRESSION.purchase(id);
+  ok("negotiator owned on the shared PROGRESSION singleton", PROGRESSION.isOwned("negotiator") === true);
+
+  const game = new Game(makeMockCanvas());
+  game.startGame("normal", "winding");
+  const fleeing = new Enemy("retreater", 1, 1, 1, 1, game.path, game.pathLength, 100);
+  fleeing.takeDamage(140, 0); // breaks its armor and starts the retreat
+  ok("test fixture retreater is actually retreating", fleeing.retreating === true);
+  const caught = game.catchEnemy(fleeing);
+  ok("catchEnemy() succeeds on a fleeing enemy", caught === true);
+  ok("a caught enemy is flagged and removed from the field like a retreat-escape", fleeing.caught === true && fleeing.reachedEnd === true);
+
+  game.enemies = [fleeing];
+  const livesBefore = game.lives;
+  game._simTick(1 / 60);
+  ok("catching an enemy costs no lives", game.lives === livesBefore);
+  ok("catching does not also tally as a normal retreat-escape", game.returningRetreaters === 0);
+  ok("catching queues a pending Deflector", game.pendingDeflectors === 1);
+
+  game.waveActive = false;
+  game.wave = 1;
+  game.upcomingWave = generateWave(2);
+  game.startNextWave();
+  ok("starting the next wave spawns the pending Deflector", game.deflectors.length === 1);
+  ok("pendingDeflectors resets after spawning", game.pendingDeflectors === 0);
+  ok("a Deflector starts at the far end of the path", approx(game.deflectors[0].progress, game.pathLength));
+}
+{
+  // catchEnemy() only works on enemies that are actually retreating.
+  const game = new Game(makeMockCanvas());
+  game.startGame("normal", "winding");
+  const notRetreating = new Enemy("retreater", 1, 1, 1, 1, game.path, game.pathLength, 100);
+  ok("cannot catch an enemy that isn't retreating", game.catchEnemy(notRetreating) === false);
+}
+
+// ---------------------------------------------------------------------------
+// Deflector combat: engages nearby hostiles through the normal combat
+// pipeline (so kills still pay out gold/XP/bestiary), takes return damage
+// while engaged, and retires cleanly whether it wins, loses, or gets home.
+// ---------------------------------------------------------------------------
+{
+  const game = new Game(makeMockCanvas());
+  game.startGame("normal", "winding");
+  const deflector = new Deflector(game.path, game.pathLength, 1);
+  const target = Object.assign(new Enemy("grunt", 1, 1, 1, 1, game.path, game.pathLength), { x: deflector.x, y: deflector.y, hp: 1e6, maxHp: 1e6 });
+  game.enemies = [target];
+  game.deflectors = [deflector];
+  for (let i = 0; i < 60; i++) deflector.update(1 / 60, game);
+  ok("a Deflector engages a hostile enemy within range", deflector.engaged === true);
+  ok("engaging deals damage through the normal combat pipeline", target.hp < 1e6);
+  ok("a Deflector takes return damage while engaged", deflector.hp < deflector.maxHp);
+}
+{
+  PROGRESSION.hardReset();
+  PROGRESSION.purchase("core_fireball");
+  BESTIARY.hardReset(); // clears the shared in-memory singleton, not just localStorage
+  const game = new Game(makeMockCanvas());
+  game.startGame("normal", "winding");
+  const deflector = new Deflector(game.path, game.pathLength, 1);
+  const weakTarget = Object.assign(new Enemy("grunt", 1, 1, 1, 1, game.path, game.pathLength), { x: deflector.x, y: deflector.y, hp: 1, maxHp: 42 });
+  game.enemies = [weakTarget];
+  game.deflectors = [deflector];
+  const goldBefore = game.gold;
+  deflector.update(1 / 60, game);
+  ok("a Deflector's attack can kill its target", weakTarget.dead === true);
+  game._simTick(1 / 60);
+  ok("a kill credited to a Deflector still awards gold", game.gold > goldBefore);
+  ok("a kill credited to a Deflector still records a bestiary entry", BESTIARY.getCount("grunt") === 1);
+}
+{
+  const game = new Game(makeMockCanvas());
+  game.startGame("normal", "winding");
+  const deflector = new Deflector(game.path, game.pathLength, 1);
+  game.enemies = [];
+  game.deflectors = [deflector];
+  for (let i = 0; i < 2000 && !deflector.reachedHome; i++) deflector.update(1 / 10, game);
+  ok("an unopposed Deflector eventually marches home", deflector.reachedHome === true);
+  game._simTick(1 / 60);
+  ok("a Deflector that reached home is cleared from the active list", game.deflectors.length === 0);
+}
+
+// ---------------------------------------------------------------------------
+// Settings screen: mute toggle + confirm-gated destructive actions.
+// ---------------------------------------------------------------------------
+{
+  PROGRESSION.hardReset();
+  PROGRESSION.purchase("core_fireball");
+  PROGRESSION.addXP(xpNeededForLevel(1));
+  PROGRESSION.purchase("fb_wildfire");
+  sandbox.localStorage.setItem("td_bestiary", "{}");
+  BESTIARY.recordKill("grunt");
+
+  const game = new Game(makeMockCanvas());
+  game.resetHighScores();
+  game.highScores.hard = 999;
+  game.state = "settings";
+  game.render();
+
+  const resetBtn = game.buttons.settings_resetProgress;
+  ok("settings screen exposes a Reset Skill Progress button", !!resetBtn);
+  game._handleSettingsClick(resetBtn.x + 5, resetBtn.y + 5);
+  ok("first click arms confirmation instead of resetting immediately", game._confirmAction === "settings_resetProgress" && PROGRESSION.level > 1);
+  game._handleSettingsClick(5, 5); // clicking elsewhere first should cancel it
+  ok("clicking elsewhere cancels a pending confirmation", game._confirmAction === null && PROGRESSION.level > 1);
+  game._handleSettingsClick(resetBtn.x + 5, resetBtn.y + 5);
+  game._handleSettingsClick(resetBtn.x + 5, resetBtn.y + 5);
+  ok("a confirmed second click actually performs the reset", PROGRESSION.level === 1 && PROGRESSION.coreAbility === null);
+  ok("the confirmation clears after executing", game._confirmAction === null);
+
+  game.render();
+  const bstBtn = game.buttons.settings_resetBestiary;
+  game._handleSettingsClick(bstBtn.x + 5, bstBtn.y + 5);
+  game._handleSettingsClick(bstBtn.x + 5, bstBtn.y + 5);
+  ok("Reset Enemy Index clears the bestiary", BESTIARY.getCount("grunt") === 0);
+
+  game.render();
+  const hsBtn = game.buttons.settings_resetHighScores;
+  game._handleSettingsClick(hsBtn.x + 5, hsBtn.y + 5);
+  game._handleSettingsClick(hsBtn.x + 5, hsBtn.y + 5);
+  ok("Reset High Scores clears every difficulty", game.highScores.hard === 0);
+
+  game.render();
+  const muteBtn = game.buttons.settings_mute;
+  game._handleSettingsClick(muteBtn.x + 5, muteBtn.y + 5);
+  ok("the mute toggle is not a destructive action (no confirmation armed)", game._confirmAction === null);
+
+  const backBtn = game.buttons.settings_back;
+  game._handleSettingsClick(backBtn.x + 5, backBtn.y + 5);
+  ok("the back button returns to the menu", game.state === "menu");
+}
+
+// ---------------------------------------------------------------------------
+// Render smoke test for every new screen/entity: a live Deflector plus a
+// catchable retreater on the field, the skill tree with the ultimate node,
+// and the settings screen — none of these should throw.
+// ---------------------------------------------------------------------------
+{
+  const game = new Game(makeMockCanvas());
+  game.startGame("normal", "winding");
+  const retreater = new Enemy("retreater", 1, 1, 1, 1, game.path, game.pathLength, 100);
+  retreater.takeDamage(140, 0);
+  game.enemies = [retreater];
+  game.deflectors = [new Deflector(game.path, game.pathLength, 1)];
+  game.mouse = { x: retreater.x, y: retreater.y, inCanvas: true };
+  let threw = null;
+  try {
+    game.render();
+    game.state = "skilltree";
+    game.mouse = { x: 640, y: 190, inCanvas: true }; // hover the ultimate node
+    game.render();
+    game.state = "settings";
+    game.render();
+  } catch (err) {
+    threw = err;
+  }
+  ok("render() succeeds for playing (retreater+deflector), skilltree (ultimate), and settings screens", threw === null);
+  if (threw) console.error(threw);
+}
+
 // Leave PROGRESSION on a known-good state (Fireball) for anything that runs after this file finishes.
 PROGRESSION.respec();
 PROGRESSION.purchase("core_fireball");
