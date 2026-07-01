@@ -2846,27 +2846,43 @@ class Game {
     ctx.fillText("START DEFENSE", CANVAS_W / 2, startBtnY + 33);
 
     // ---- Player level / XP progress ---------------------------------
+    // Three clearly-separated rows (label row / bar / XP readout) instead
+    // of cramming everything onto one baseline right above the bar, which
+    // used to visually collide with it.
     const metaY = startBtnY + 66;
-    const barW = 340, barH = 9;
-    ctx.font = "bold 11px Segoe UI, Arial";
-    ctx.fillStyle = "#67e8f9";
+    const barW = 340, barH = 10;
+    const barX = CANVAS_W / 2 - barW / 2;
+
+    ctx.font = "bold 12px Segoe UI, Arial";
     ctx.textAlign = "left";
-    ctx.fillText(`LEVEL ${PROGRESSION.level}`, CANVAS_W / 2 - barW / 2, metaY - 6);
+    ctx.fillStyle = "#67e8f9";
+    ctx.fillText(`LEVEL ${PROGRESSION.level}`, barX, metaY);
     ctx.textAlign = "right";
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "10px Segoe UI, Arial";
-    ctx.fillText(`${PROGRESSION.xpIntoLevel} / ${PROGRESSION.xpForNext} XP  \u2022  ${PROGRESSION.availablePoints} skill pt${PROGRESSION.availablePoints === 1 ? "" : "s"} to spend`, CANVAS_W / 2 + barW / 2, metaY - 6);
+    ctx.fillStyle = PROGRESSION.availablePoints > 0 ? "#facc15" : "#94a3b8";
+    ctx.font = "bold 12px Segoe UI, Arial";
+    ctx.fillText(`${PROGRESSION.availablePoints} skill pt${PROGRESSION.availablePoints === 1 ? "" : "s"} available`, barX + barW, metaY);
+
+    const barY = metaY + 12;
     ctx.textAlign = "center";
     ctx.fillStyle = "rgba(0,0,0,0.4)";
-    roundRect(ctx, CANVAS_W / 2 - barW / 2, metaY, barW, barH, 4);
+    roundRect(ctx, barX, barY, barW, barH, 5);
     ctx.fill();
     const xpFrac = clamp(PROGRESSION.xpIntoLevel / PROGRESSION.xpForNext, 0, 1);
     ctx.fillStyle = "#22d3ee";
-    roundRect(ctx, CANVAS_W / 2 - barW / 2, metaY, barW * xpFrac, barH, 4);
+    roundRect(ctx, barX, barY, barW * xpFrac, barH, 5);
     ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.18)";
+    ctx.lineWidth = 1;
+    roundRect(ctx, barX, barY, barW, barH, 5);
+    ctx.stroke();
+
+    ctx.font = "10px Segoe UI, Arial";
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText(`${PROGRESSION.xpIntoLevel} / ${PROGRESSION.xpForNext} XP`, CANVAS_W / 2, barY + barH + 14);
+    const metaBottom = barY + barH + 18;
 
     // ---- Skill tree / bestiary navigation ----------------------------
-    const navY = metaY + 24;
+    const navY = metaBottom + 12;
     const navW = 190, navH = 38, navGap = 18;
     const navStartX = CANVAS_W / 2 - navW - navGap / 2;
 
