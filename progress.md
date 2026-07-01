@@ -6,11 +6,13 @@ Follow-up prompt 2: add QoL like turret targeting, fix any bugs. And add more st
 
 Follow-up prompt 3: make it so upgrading special towers boost their special abilities, for example tesla will richoet off more enemies and all that. add 5 max levels. Also add this: Every 10 Wave An Special Boss comes, that have special abilities Also make an new github Repo called "Keep Watch!" with this new content.
 
-## Status: Complete and verified (four passes)
+Follow-up prompt 4: Make it so upgrading towers give them special abilities (only at lvl 5) for exaple alchemist Poisen forming a bubble that staays there briefly. Add more special Bosses. Make the more clean and avoid overlap. Re-Push it to github (:< Also add a feature where you can hover over an enemy to see their stats
+
+## Status: Complete and verified (five passes)
 
 Built "Keep Watch", a single-page HTML5 Canvas + vanilla JS tower defense
-game (no build step, no dependencies). Now pushed to its own GitHub repo
-(named `Keep-Watch` — GitHub repo names can't contain spaces or `!`).
+game (no build step, no dependencies). Pushed to its own GitHub repo (named
+`Keep-Watch` — GitHub repo names can't contain spaces or `!`).
 
 ## Pass 4 additions (this session)
 
@@ -299,6 +301,139 @@ game (no build step, no dependencies). Now pushed to its own GitHub repo
   forced game-over → "Play Again" → menu (menu still retains the
   last-selected map). All passed.
 
+## Pass 5 additions (this session)
+
+1. **Level-5-exclusive "ultimate" abilities.** On top of the existing
+   continuous per-level scaling, hitting level 5 now flips on a one-off
+   capstone flag per tower (`towerStatsAtLevel` in `js/data.js`, wired
+   through `Tower`/`Projectile`/`Enemy` in `js/entities.js`), each with its
+   own mechanic:
+   - **Archer — Piercing Shot** (`pierce`): on impact, `Projectile.hit`
+     searches ~60px past the primary target along the arrow's flight path
+     and damages (60% dmg) whoever it finds there.
+   - **Cannon — Concussion Blast** (`concussive` + `concussiveStun`):
+     every secondary target caught in the splash also gets `applyFreeze()`'d
+     for 0.5s (a full, zero-speed halt — new mechanic, separate from slow).
+   - **Frost — Deep Freeze** (`deepFreeze` + `deepFreezeDuration`): if the
+     projectile's target already has an active `slowTimer` from a prior
+     hit, this hit calls `applyFreeze()` instead of/on top of re-slowing.
+   - **Sniper — Kill Shot** (`killShotEvery` + `killShotMult`): `Tower`
+     tracks a per-instance `shotCount`; every 4th shot at max level gets a
+     one-off stat override (2.5x damage, `isKillShot` flag) applied in
+     `Tower.fire` without mutating the shared `stats()` object. The
+     projectile renders as a larger glowing gold round.
+   - **Tesla — Overcharged** (`overcharged`): `Game.spawnLightning` skips
+     the `dmg *= 0.72` per-jump decay when set, so every enemy in the chain
+     takes full damage instead of a diminishing amount.
+   - **Alchemist — Toxic Bloom** (`poisonPool` + `poisonPoolRadius/Duration`):
+     `Projectile.hit` calls the new `Game.spawnPoisonPool`, which creates a
+     `PoisonPool` entity (`js/entities.js`) — a ~3.2s lingering ground zone
+     that re-applies poison every ~0.45s to *any* enemy currently standing
+     in it (not just whoever was there at impact), rendered as a pulsing
+     green pool with rising bubbles (`Game._drawPoisonPools`).
+   - All flags are `false`/`0` below level 5 (verified in `test_logic.js`).
+     The sidebar always reserves a line for this (`_towerUltimateLine`),
+     showing a greyed-out "Ultimate: <name> (Lv.5)" hint before it unlocks
+     and a glowing gold "★ <name>" once active — this keeps the panel's
+     layout perfectly stable across upgrades instead of jumping around.
+2. **2 more special bosses** (5 total now in `SPECIAL_BOSS_ROTATION`,
+   still one every 10th wave, still rotating in a fixed order):
+   - **Swarmcaller** — `summonInterval`/`summonType`/`summonCount` on the
+     enemy def; `Enemy.update` sets `wantsSummon` on a timer, and
+     `Game._simTick` calls the new `Game.spawnSummon`, which spawns a pair
+     of Splitlings just behind it on the path. Rendered as a cyan hexagon
+     with orbiting minion motes.
+   - **Reaper** — `drainRadius`/`drainRatio` on the enemy def; the
+     death-resolution loop in `Game._simTick` now also checks, for every
+     enemy that just died, whether any living Reaper is within
+     `drainRadius` and heals it for `drainRatio` of the victim's max hp.
+     Rendered as a dark hexagon with glowing red eyes and a faint dashed
+     drain-radius ring, so kill-order around it visibly matters.
+3. **"Avoid overlap" / visual cleanup pass:**
+   - **Lane offset** (`Enemy.laneOffset`, set once at construction, applied
+     perpendicular to the path heading every `update()`): previously,
+     Splitlings and (now) summoned minions spawned at nearly identical
+     `progress` would render exactly on top of each other, since `x`/`y`
+     are always recomputed from `progress` every tick (a manual x/y
+     override after construction gets silently clobbered on the very next
+     `update()` — this bit a test in this same session, see below). Each
+     enemy now gets a small random perpendicular offset from the path
+     centerline so clustered spawns visibly fan out instead of stacking.
+   - **Sidebar layout locked to fixed offsets** regardless of whether the
+     ultimate-ability line has real content yet, so upgrading a tower from
+     level 4 to level 5 doesn't shift the targeting buttons / upgrade / sell
+     buttons down and risk them jumping under the cursor mid-click.
+   - New freeze/status rendering (icy spikes + tint) and the new boss
+     drain-radius ring reuse the same dashed-circle language as the
+     existing Warlord aura ring for visual consistency.
+4. **Hover-to-inspect enemies.** `Game._drawEnemies` now does hover-hit
+   testing against the mouse each frame (`this.hoverEnemy`), and the new
+   `Game._drawEnemyTooltip` draws a small panel with HP, current effective
+   speed, armor (if any), gold reward, and status badges (Poisoned / Slowed
+   / Frozen / Shielded / Enraged / Hastened). The panel flips to the
+   opposite side of the enemy and clamps vertically so it never runs off
+   the field or under the sidebar; `renderGameToText` also exposes
+   `hoverEnemy` for automated testing.
+
+## Testing performed (pass 5)
+
+- Extended `test_logic.js` (239 assertions total, all passing) to also load
+  the full `js/game.js` `Game` class into the same Node `vm` sandbox (with a
+  permissive `Proxy`-based mock `CanvasRenderingContext2D`, a mock
+  `localStorage`, and `window`/`SFX` stubs) so the higher-level simulation
+  can be exercised without a browser:
+  - All 6 ultimate flags are confirmed `false`/`0` at level 4 and correctly
+    flip on at level 5, with the right auxiliary values (`concussiveStun`,
+    `deepFreezeDuration`, `killShotMult`, `poisonPoolRadius/Duration`).
+  - Overcharged Tesla: chain damage confirmed equal across all 3 jumps
+    (vs. decaying) via `Game.spawnLightning`.
+  - Piercing Archer / Concussive Cannon / Deep-Freeze Frost: each verified
+    directly through `Projectile.hit(game)` against hand-placed enemies.
+  - Kill Shot Sniper: fired 8 shots through the real `Tower.fire`, confirmed
+    exactly shots #4 and #8 carry `isKillShot`/boosted damage and the rest
+    don't.
+  - Toxic Bloom: confirmed a `PoisonPool` is created on impact and that
+    ticking it for ~0.5s re-poisons an enemy standing in it.
+  - Swarmcaller: `Game.spawnSummon` adds exactly `summonCount` new
+    Splitlings of the configured type.
+  - Reaper: a full `Game._simTick()` correctly heals a nearby Reaper when
+    another enemy dies in the same tick (this test initially failed because
+    it placed enemies via a post-construction `x`/`y` override, which
+    `Enemy.update()` immediately overwrites from `progress` — fixed by
+    constructing enemies with the right `startProgress` instead, see
+    "Known limitations" below for the general gotcha).
+  - Lane offset: 8 enemies constructed at identical `progress` produce at
+    least 2 distinct positions.
+  - A full `Game.render()` smoke test with a maxed tower, a special boss, an
+    active poison pool, and a hovered-enemy tooltip all on screen at once,
+    asserting it doesn't throw.
+- Playwright end-to-end pass (temporary `test_pw_ultimates.js`, run then
+  removed) against a live `python3 -m http.server` instance, 22/22 checks
+  passed with **zero console errors**:
+  - Started a real game, placed all 6 tower types (had to fund gold
+    *before* placing all 6 — ran out mid-loop the first time since normal
+    difficulty only starts with 160g), upgraded every one to level 5 via
+    real button state, and confirmed `tower.stats()` reflects all 6
+    ultimate flags.
+  - Screenshotted the maxed sidebar — confirmed the "★ Piercing Shot" line,
+    "Multishot: +2 extra targets", and "MAX LEVEL" button all render without
+    any overlap.
+  - Force-spawned and screenshotted all 5 special bosses one at a time
+    (paused + rendered a single static frame, same trick as prior passes to
+    avoid enemies drifting mid-capture) and confirmed hovering each one
+    populates `renderGameToText().hoverEnemy` with the right type — visually
+    confirmed Warlord's crown+aura, Behemoth's spikes, Revenant's shield
+    bubble, Swarmcaller's orbiting motes, and Reaper's glowing eyes all
+    render distinctly, plus the new hover tooltip panel next to each.
+  - Screenshotted an active poison pool (dashed green ring around a Tank)
+    and confirmed ticking it in-browser for 1.5s of simulated time reduces
+    the standing enemy's hp.
+  - Initial coordinate mistake: raw canvas-space pixel coordinates don't
+    match page-space click coordinates once the canvas is CSS-scaled to fit
+    the stage — fixed by mapping through the canvas's actual
+    `getBoundingClientRect()` for every click.
+- `node --check` on all 3 edited JS files; no linter errors reported.
+
 ## Known limitations / ideas for a future pass
 
 - Enemy mixes are weighted-random per wave; no per-wave hand-authored
@@ -318,11 +453,21 @@ game (no build step, no dependencies). Now pushed to its own GitHub repo
 - The wave-preview tooltip only appears while hovering the Start Wave
   button — there's no always-visible "next up" indicator for players who
   don't hover.
-- The special-boss rotation order (Warlord → Behemoth → Revenant) is fixed
-  rather than randomized, so it becomes fully predictable once you've seen
-  one full cycle.
-- Balancing for the 5-level tower curve and the special bosses' hp/rewards
-  is a reasoned first pass, not rigorously simulated/tuned across many runs.
-- Multishot (archer) and poison spread (alchemist) pick their extra targets
+- The special-boss rotation order (Warlord → Behemoth → Revenant → Swarmcaller
+  → Reaper) is fixed rather than randomized, so it becomes fully predictable
+  once you've seen one full cycle.
+- Balancing for the 5-level tower curve, the level-5 ultimates, and the
+  special bosses' hp/rewards is a reasoned first pass, not rigorously
+  simulated/tuned across many runs (e.g. Kill Shot's 4-shot cadence and
+  2.5x multiplier, or Toxic Bloom's pool radius/duration, were chosen by
+  feel rather than measured dps parity across towers).
+- Multishot (archer), poison spread (alchemist), and the new pierce/
+  concussive/poison-pool ultimates all pick/affect their extra targets
   independently each shot/impact — there's no cooldown or diminishing
   returns for hitting the exact same clustered group repeatedly.
+- Gotcha for future test/tooling authors: `Enemy.x`/`Enemy.y` are always
+  recomputed from `Enemy.progress` (plus the new `laneOffset`) inside
+  `update()`. Setting `x`/`y` directly after construction only "sticks"
+  until the next `update()` call — pass the desired `startProgress` to the
+  constructor instead (or pause the game / skip calling `update()`) when
+  you need a stable hand-placed position.

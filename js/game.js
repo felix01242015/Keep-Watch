@@ -23,6 +23,7 @@ class Game {
     this.placingType = null;
     this.selectedTower = null;
     this.hoverTower = null;
+    this.hoverEnemy = null;
 
     this.towers = [];
     this.enemies = [];
@@ -30,6 +31,7 @@ class Game {
     this.lightnings = [];
     this.particles = [];
     this.floatingTexts = [];
+    this.poisonPools = [];
 
     this.gold = 0;
     this.lives = 0;
@@ -177,6 +179,7 @@ class Game {
     this.lightnings = [];
     this.particles = [];
     this.floatingTexts = [];
+    this.poisonPools = [];
     this.selectedTower = null;
     this.placingType = null;
     this.waveActive = false;
@@ -238,6 +241,7 @@ class Game {
     for (const t of this.towers) t.update(dt, this.enemies, this);
     for (const p of this.projectiles) p.update(dt, this);
     for (const l of this.lightnings) l.update(dt);
+    for (const p of this.poisonPools) p.update(dt, this);
     this._applyAuras();
     for (const e of this.enemies) e.update(dt);
     for (const p of this.particles) p.update(dt);
@@ -245,6 +249,7 @@ class Game {
 
     for (const e of this.enemies) {
       if (e.wantsHealPulse && !e.dead && !e.reachedEnd) this.applyHealPulse(e);
+      if (e.wantsSummon && !e.dead && !e.reachedEnd) this.spawnSummon(e);
     }
 
     if (this.shake > 0) this.shake -= dt * 3;
@@ -264,6 +269,14 @@ class Game {
         this.floatingTexts.push(new FloatingText(e.x, e.y - 10, `+${e.reward}`, "#facc15"));
         SFX.death();
         if (e.def.splitsInto) this.spawnSplit(e);
+        // Reaper special boss: drains life from any enemy that dies nearby.
+        for (const r of this.enemies) {
+          if (r === e || r.dead || r.reachedEnd || !r.def.drainRadius) continue;
+          if (dist(r.x, r.y, e.x, e.y) <= r.def.drainRadius) {
+            r.heal(e.maxHp * r.def.drainRatio);
+            this.spawnHitParticles(r.x, r.y, "#94a3b8");
+          }
+        }
       }
       if (e.reachedEnd && !e._counted) {
         e._counted = true;
@@ -283,6 +296,7 @@ class Game {
     this.lightnings = this.lightnings.filter((l) => !l.dead);
     this.particles = this.particles.filter((p) => !p.dead);
     this.floatingTexts = this.floatingTexts.filter((f) => !f.dead);
+    this.poisonPools = this.poisonPools.filter((p) => !p.dead);
 
     if (this.selectedTower && !this.towers.includes(this.selectedTower)) {
       this.selectedTower = null;
@@ -336,7 +350,9 @@ class Game {
       hit.add(current.id);
       if (chainsLeft <= 0) break;
       chainsLeft--;
-      dmg *= 0.72;
+      // Tesla "Overcharged" ultimate: at max level the chain no longer
+      // weakens per jump — every link hits just as hard as the first.
+      if (!stats.overcharged) dmg *= 0.72;
       let next = null;
       let bestD = stats.chainRange;
       for (const e of this.enemies) {
@@ -402,11 +418,12 @@ class Game {
     }
   }
 
-  spawnHitParticles(x, y, color) {
-    for (let i = 0; i < 4; i++) {
+  spawnHitParticles(x, y, color, big = false) {
+    const count = big ? 10 : 4;
+    for (let i = 0; i < count; i++) {
       const a = Math.random() * TAU;
-      const spd = 40 + Math.random() * 60;
-      this.particles.push(new Particle(x, y, Math.cos(a) * spd, Math.sin(a) * spd, color, 0.25 + Math.random() * 0.15, 2 + Math.random() * 2));
+      const spd = (big ? 70 : 40) + Math.random() * (big ? 100 : 60);
+      this.particles.push(new Particle(x, y, Math.cos(a) * spd, Math.sin(a) * spd, big ? "#fef08a" : color, (big ? 0.35 : 0.25) + Math.random() * 0.15, (big ? 3 : 2) + Math.random() * 2));
     }
   }
 
@@ -416,6 +433,26 @@ class Game {
       const r = Math.random() * radius;
       this.particles.push(new Particle(x + Math.cos(a) * r, y + Math.sin(a) * r, Math.cos(a) * 12, Math.sin(a) * 12 - 15, "#a3e635", 0.4 + Math.random() * 0.3, 3 + Math.random() * 2));
     }
+  }
+
+  // Alchemist "Toxic Bloom" ultimate: a lingering ground pool that keeps
+  // poisoning anyone standing in it until it fades.
+  spawnPoisonPool(x, y, radius, dps, poisonDuration) {
+    this.poisonPools.push(new PoisonPool(x, y, radius, dps, poisonDuration));
+  }
+
+  // Swarmcaller special boss: periodically calls in reinforcements just
+  // behind itself on the path.
+  spawnSummon(boss) {
+    const childDef = ENEMY_TYPES[boss.def.summonType];
+    if (!childDef) return;
+    const { hpMult, speedMult, rewardMult } = waveScaling(this.wave);
+    for (let i = 0; i < boss.def.summonCount; i++) {
+      const startProgress = Math.max(0, boss.progress - 22 - i * 16);
+      const child = new Enemy(boss.def.summonType, this.wave, hpMult * this.enemyHpMult, speedMult, rewardMult, this.path, this.pathLength, startProgress);
+      this.enemies.push(child);
+    }
+    this.spawnHitParticles(boss.x, boss.y, boss.def.color, true);
   }
 
   spawnExplosion(x, y, radius, color) {
@@ -682,6 +719,7 @@ class Game {
     this._drawField();
     this._drawDecorations();
     this._drawPath();
+    this._drawPoisonPools();
     this._drawRangePreviews();
     this._drawTowers();
     this._drawEnemies();
@@ -695,6 +733,7 @@ class Game {
     this._drawSidebar();
     this._drawBanner();
     this._drawWavePreview();
+    this._drawEnemyTooltip();
 
     ctx.restore();
 
@@ -825,6 +864,45 @@ class Game {
     ctx.moveTo(path[0].x, path[0].y);
     for (let i = 1; i < path.length; i++) ctx.lineTo(path[i].x, path[i].y);
     ctx.stroke();
+  }
+
+  // Ground-level lingering pools left by max-level Alchemist towers.
+  _drawPoisonPools() {
+    const ctx = this.ctx;
+    for (const p of this.poisonPools) {
+      const t = p.life / p.maxLife;
+      const wob = 1 + Math.sin(this.time * 5 + p.x) * 0.04;
+      ctx.save();
+      ctx.globalAlpha = clamp(t * 1.3, 0, 0.55);
+      const grad = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.radius * wob);
+      grad.addColorStop(0, "rgba(163,230,53,0.65)");
+      grad.addColorStop(0.7, "rgba(101,163,13,0.4)");
+      grad.addColorStop(1, "rgba(54,83,20,0)");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.radius * wob, 0, TAU);
+      ctx.fill();
+      ctx.globalAlpha = clamp(t, 0, 0.8);
+      ctx.strokeStyle = "#bef264";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([3, 5]);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.radius * wob, 0, TAU);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      // A couple of slow bubbles rising out of the pool.
+      for (let i = 0; i < 2; i++) {
+        const bp = (this.time * 0.6 + i * 0.5 + p.x * 0.01) % 1;
+        const bx = p.x + Math.sin(this.time * 2 + i * 3 + p.y) * p.radius * 0.4;
+        const by = p.y - bp * 10;
+        ctx.globalAlpha = clamp((1 - bp) * t, 0, 0.6);
+        ctx.fillStyle = "#d9f99d";
+        ctx.beginPath();
+        ctx.arc(bx, by, 2 + bp * 2, 0, TAU);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
   }
 
   _drawRangePreviews() {
@@ -1303,6 +1381,19 @@ class Game {
 
   _drawEnemies() {
     const ctx = this.ctx;
+    this.hoverEnemy = null;
+    if (this.mouse.inCanvas && this.mouse.x < FIELD_W && this.mouse.y > FIELD_Y0 && !this.placingType) {
+      let best = null;
+      let bestD = Infinity;
+      for (const e of this.enemies) {
+        const d = dist(e.x, e.y, this.mouse.x, this.mouse.y);
+        if (d <= e.radius + 5 && d < bestD) {
+          bestD = d;
+          best = e;
+        }
+      }
+      this.hoverEnemy = best;
+    }
     for (const e of this.enemies) {
       ctx.save();
       ctx.translate(e.x, e.y);
@@ -1319,6 +1410,28 @@ class Game {
         ctx.setLineDash([5, 7]);
         ctx.beginPath();
         ctx.arc(0, 0, e.def.auraRadius, 0, TAU);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+      if (e.def.drainRadius) {
+        ctx.save();
+        ctx.strokeStyle = `rgba(30,41,59,${0.32 + 0.14 * Math.sin(e.wobble * 1.2)})`;
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([2, 8]);
+        ctx.beginPath();
+        ctx.arc(0, 0, e.def.drainRadius, 0, TAU);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+      if (this.hoverEnemy === e) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(255,255,255,0.85)";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([3, 4]);
+        ctx.beginPath();
+        ctx.arc(0, 0, e.radius + 6, 0, TAU);
         ctx.stroke();
         ctx.setLineDash([]);
         ctx.restore();
@@ -1511,6 +1624,41 @@ class Game {
           ctx.arc(0, 0, e.radius + 6, 0, TAU);
           ctx.fill();
         }
+      } else if (e.def.shape === "swarmcaller") {
+        drawPolygon(ctx, 0, 0, e.radius, 6, Math.PI / 6);
+        ctx.fill();
+        ctx.strokeStyle = flash ? "#fff" : e.def.dark;
+        ctx.lineWidth = 4;
+        ctx.stroke();
+        // Orbiting minion motes hint at the summoning mechanic.
+        ctx.save();
+        ctx.rotate(-e.angle);
+        for (let i = 0; i < 3; i++) {
+          const a = e.wobble * 1.4 + (i / 3) * TAU;
+          const r = e.radius + 9;
+          ctx.fillStyle = flash ? "#fff" : "#7dd3fc";
+          ctx.beginPath();
+          ctx.arc(Math.cos(a) * r, Math.sin(a) * r, 3.5, 0, TAU);
+          ctx.fill();
+        }
+        ctx.restore();
+      } else if (e.def.shape === "reaper") {
+        drawPolygon(ctx, 0, 0, e.radius, 6, Math.PI / 6);
+        ctx.fill();
+        ctx.strokeStyle = flash ? "#fff" : "#020617";
+        ctx.lineWidth = 4;
+        ctx.stroke();
+        // Glowing eyes, always upright regardless of body rotation.
+        ctx.save();
+        ctx.rotate(-e.angle);
+        ctx.fillStyle = flash ? "#fff" : `rgba(239,68,68,${0.7 + 0.3 * Math.sin(e.wobble * 3)})`;
+        ctx.beginPath();
+        ctx.arc(-e.radius * 0.3, -e.radius * 0.1, 2.6, 0, TAU);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(e.radius * 0.3, -e.radius * 0.1, 2.6, 0, TAU);
+        ctx.fill();
+        ctx.restore();
       } else {
         ctx.beginPath();
         ctx.arc(0, 0, e.radius, 0, TAU);
@@ -1524,6 +1672,21 @@ class Game {
         ctx.fillStyle = "rgba(125,211,252,0.35)";
         ctx.beginPath();
         ctx.arc(0, 0, e.radius + 3, 0, TAU);
+        ctx.fill();
+      }
+      if (e.freezeTimer > 0) {
+        ctx.strokeStyle = "rgba(224,242,254,0.9)";
+        ctx.lineWidth = 2;
+        for (let i = 0; i < 3; i++) {
+          const a = (i / 3) * TAU + e.wobble * 0.4;
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(a) * e.radius * 0.2, Math.sin(a) * e.radius * 0.2);
+          ctx.lineTo(Math.cos(a) * (e.radius + 5), Math.sin(a) * (e.radius + 5));
+          ctx.stroke();
+        }
+        ctx.fillStyle = "rgba(224,242,254,0.25)";
+        ctx.beginPath();
+        ctx.arc(0, 0, e.radius + 2, 0, TAU);
         ctx.fill();
       }
       if (e.poisonTimer > 0) {
@@ -1586,7 +1749,16 @@ class Game {
         ctx.closePath();
         ctx.fill();
       } else if (p.def.projectile === "bullet") {
-        ctx.fillRect(-8, -1.5, 16, 3);
+        if (p.isKillShot) {
+          // Sniper "Kill Shot" ultimate: a bigger, glowing golden round.
+          ctx.shadowColor = "#fde047";
+          ctx.shadowBlur = 10;
+          ctx.fillStyle = "#fde047";
+          ctx.fillRect(-11, -2.2, 22, 4.4);
+          ctx.shadowBlur = 0;
+        } else {
+          ctx.fillRect(-8, -1.5, 16, 3);
+        }
       } else if (p.def.projectile === "vial") {
         ctx.beginPath();
         ctx.arc(0, 0, 4, 0, TAU);
@@ -1759,6 +1931,85 @@ class Game {
     ctx.restore();
   }
 
+  // Hover-over-enemy tooltip: quick stat + status readout, positioned to
+  // avoid running off the play field or overlapping the sidebar.
+  _drawEnemyTooltip() {
+    const e = this.hoverEnemy;
+    if (!e || this.placingType) return;
+    const ctx = this.ctx;
+
+    const statLines = [
+      { text: `HP  ${Math.max(0, Math.ceil(e.hp))} / ${Math.round(e.maxHp)}`, color: "#e5e7eb" },
+      { text: `Speed  ${Math.round(e.speed)} px/s`, color: "#e5e7eb" },
+    ];
+    if (e.def.armor) statLines.push({ text: `Armor  ${e.def.armor}`, color: "#94a3b8" });
+    statLines.push({ text: `Reward  ${e.reward}g`, color: "#facc15" });
+
+    const statuses = [];
+    if (e.shielded) statuses.push({ text: "\u25C8 Shielded", color: "#c4b5fd" });
+    if (e.enraged) statuses.push({ text: "\u2668 Enraged", color: "#ef4444" });
+    if (e.auraMult > 1) statuses.push({ text: "\u2192 Hastened", color: "#f43f5e" });
+    if (e.freezeTimer > 0) statuses.push({ text: "\u2744 Frozen", color: "#e0f2fe" });
+    else if (e.slowTimer > 0) statuses.push({ text: "\u2744 Slowed", color: "#7dd3fc" });
+    if (e.poisonTimer > 0) statuses.push({ text: "\u2620 Poisoned", color: "#a3e635" });
+
+    const rowH = 15;
+    const headerH = 22;
+    const pad = 10;
+    const pw = 168;
+    const ph = headerH + statLines.length * rowH + (statuses.length ? statuses.length * rowH + 6 : 0) + pad;
+
+    let px = e.x + e.radius + 14;
+    if (px + pw + 6 > FIELD_W) px = e.x - e.radius - 14 - pw;
+    px = clamp(px, 6, FIELD_W - pw - 6);
+    let py = e.y - ph / 2;
+    py = clamp(py, FIELD_Y0 + 6, CANVAS_H - ph - 6);
+
+    ctx.save();
+    ctx.fillStyle = "rgba(10,14,20,0.95)";
+    roundRect(ctx, px, py, pw, ph, 8);
+    ctx.fill();
+    ctx.strokeStyle = hexToRgba(e.def.color, 0.7);
+    ctx.lineWidth = 1.5;
+    roundRect(ctx, px, py, pw, ph, 8);
+    ctx.stroke();
+
+    ctx.textAlign = "left";
+    ctx.fillStyle = e.def.color;
+    ctx.font = "bold 13px Segoe UI, Arial";
+    ctx.fillText(e.def.name, px + 12, py + 17);
+    if (e.def.isSpecialBoss) {
+      ctx.fillStyle = "#f43f5e";
+      ctx.font = "9px Segoe UI, Arial";
+      ctx.textAlign = "right";
+      ctx.fillText("BOSS", px + pw - 10, py + 16);
+      ctx.textAlign = "left";
+    }
+
+    ctx.font = "11px Segoe UI, Arial";
+    let ly = py + headerH + 10;
+    for (const line of statLines) {
+      ctx.fillStyle = line.color;
+      ctx.fillText(line.text, px + 12, ly);
+      ly += rowH;
+    }
+    if (statuses.length) {
+      ly += 2;
+      ctx.strokeStyle = "rgba(255,255,255,0.12)";
+      ctx.beginPath();
+      ctx.moveTo(px + 10, ly - rowH + 5);
+      ctx.lineTo(px + pw - 10, ly - rowH + 5);
+      ctx.stroke();
+      for (const s of statuses) {
+        ctx.fillStyle = s.color;
+        ctx.font = "bold 11px Segoe UI, Arial";
+        ctx.fillText(s.text, px + 12, ly);
+        ly += rowH;
+      }
+    }
+    ctx.restore();
+  }
+
   _drawTopBar() {
     const ctx = this.ctx;
     ctx.save();
@@ -1870,6 +2121,15 @@ class Game {
     }
   }
 
+  // The sidebar always reserves a slot for this line (even below Lv.5) so
+  // the panel layout never jumps around as a tower is upgraded.
+  _towerUltimateLine(type, level) {
+    const name = TOWER_ULTIMATE_NAMES[type];
+    if (!name) return null;
+    if (level >= MAX_LEVEL) return { text: `\u2605 ${name}`, active: true };
+    return { text: `Ultimate: ${name} (Lv.5)`, active: false };
+  }
+
   _drawSidebar() {
     const ctx = this.ctx;
     const sx = FIELD_W;
@@ -1963,14 +2223,26 @@ class Game {
         ctx.fillText(ability, sx + 16, panelY + 80);
       }
 
+      const ultimate = this._towerUltimateLine(t.type, t.level);
+      if (ultimate) {
+        ctx.fillStyle = ultimate.active ? "#facc15" : "#5b6472";
+        ctx.font = ultimate.active ? "bold 11px Segoe UI, Arial" : "10px Segoe UI, Arial";
+        if (ultimate.active) {
+          ctx.shadowColor = "rgba(250,204,21,0.7)";
+          ctx.shadowBlur = 6 + Math.sin(this.time * 5) * 2;
+        }
+        ctx.fillText(ultimate.text, sx + 16, panelY + 94);
+        ctx.shadowBlur = 0;
+      }
+
       ctx.fillStyle = "#8aa0b4";
       ctx.font = "bold 10px Segoe UI, Arial";
-      ctx.fillText("TARGETING  [C]", sx + 16, panelY + 96);
+      ctx.fillText("TARGETING  [C]", sx + 16, panelY + 110);
 
       const tmW = (SIDEBAR_W - 24 - 3 * 4) / 4;
       TARGET_MODES.forEach((mode, i) => {
         const mx = sx + 12 + i * (tmW + 4);
-        const my = panelY + 100;
+        const my = panelY + 114;
         const mh = 20;
         const mbtn = this._button("target_" + mode, mx, my, tmW, mh);
         const sel = t.targetMode === mode;
@@ -1985,7 +2257,7 @@ class Game {
       });
 
       const maxed = t.level >= MAX_LEVEL;
-      const upBtn = this._button("upgrade", sx + 12, panelY + 128, SIDEBAR_W - 24, 32);
+      const upBtn = this._button("upgrade", sx + 12, panelY + 142, SIDEBAR_W - 24, 32);
       const cost = maxed ? 0 : towerUpgradeCost(t.type, t.level);
       const canUp = !maxed && this.gold >= cost;
       ctx.fillStyle = maxed ? "#374151" : canUp ? "#2563eb" : "#1f2937";
@@ -1996,7 +2268,7 @@ class Game {
       ctx.font = "bold 12px Segoe UI, Arial";
       ctx.fillText(maxed ? "MAX LEVEL" : `Upgrade [U] — ${cost}g`, upBtn.x + upBtn.w / 2, upBtn.y + upBtn.h / 2 + 1);
 
-      const sellBtn = this._button("sell", sx + 12, panelY + 166, SIDEBAR_W - 24, 28);
+      const sellBtn = this._button("sell", sx + 12, panelY + 180, SIDEBAR_W - 24, 28);
       const refund = Math.round(towerTotalInvested(t.type, t.level) * SELL_REFUND_RATIO);
       ctx.fillStyle = "#7f1d1d";
       roundRect(ctx, sellBtn.x, sellBtn.y, sellBtn.w, sellBtn.h, 6);
@@ -2344,8 +2616,13 @@ class Game {
         auraMult: e.auraMult,
         enraged: e.enraged,
         shielded: e.shielded,
+        frozen: e.freezeTimer > 0,
+        slowed: e.slowTimer > 0,
+        poisoned: e.poisonTimer > 0,
       })),
       enemyCount: this.enemies.length,
+      hoverEnemy: this.hoverEnemy ? { id: this.hoverEnemy.id, type: this.hoverEnemy.type } : null,
+      poisonPoolCount: this.poisonPools.length,
       buttons: Object.fromEntries(Object.entries(this.buttons).map(([k, v]) => [k, { x: Math.round(v.x), y: Math.round(v.y), w: v.w, h: v.h }])),
     };
     return JSON.stringify(payload);

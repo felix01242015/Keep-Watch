@@ -182,12 +182,24 @@ const MAX_LEVEL = 5;
 const UPGRADE_COST_MULT = 0.85;
 const SELL_REFUND_RATIO = 0.7;
 
+// Names shown in the sidebar for each tower's level-5-exclusive "ultimate"
+// ability (see the flags computed at the bottom of towerStatsAtLevel).
+const TOWER_ULTIMATE_NAMES = {
+  archer: "Piercing Shot",
+  cannon: "Concussion Blast",
+  frost: "Deep Freeze",
+  sniper: "Kill Shot",
+  tesla: "Overcharged",
+  poison: "Toxic Bloom",
+};
+
 // Special-ability progressions are expressed per-level (not per-lvlIdx) so
 // they read naturally: level 1 is the base tower, level MAX_LEVEL is its
 // fully evolved "signature" form.
 function towerStatsAtLevel(typeKey, level) {
   const base = TOWER_TYPES[typeKey];
   const lvlIdx = level - 1;
+  const maxed = level >= MAX_LEVEL;
   return {
     damage: base.damage * Math.pow(LEVEL_MULT.damage, lvlIdx),
     range: base.range * Math.pow(LEVEL_MULT.range, lvlIdx),
@@ -209,6 +221,27 @@ function towerStatsAtLevel(typeKey, level) {
     armorPierce: base.armorPierce !== undefined ? clamp((level - 1) * 0.18, 0, 0.72) : 0,
     // Archer: fires extra simultaneous arrows at additional targets.
     multishot: base.multishot !== undefined ? (level >= 5 ? 2 : level >= 3 ? 1 : 0) : 0,
+
+    // ---- Level-5-exclusive "ultimate" abilities — a capstone on top of the
+    // continuous scaling above, only active once a tower is fully maxed. ----
+    // Archer: arrows punch through their target to strike whoever's behind it.
+    pierce: base.multishot !== undefined && maxed,
+    // Cannon: splash also briefly stuns (fully halts) secondary targets.
+    concussive: base.splash && maxed,
+    concussiveStun: 0.5,
+    // Frost: re-hitting an already-slowed target freezes it solid for a beat.
+    deepFreeze: base.slowFactor !== undefined && maxed,
+    deepFreezeDuration: 0.6,
+    // Sniper: every 4th shot is a guaranteed critical hit.
+    killShotEvery: base.armorPierce !== undefined && maxed ? 4 : 0,
+    killShotMult: 2.5,
+    // Tesla: chain damage no longer decays per jump.
+    overcharged: base.chain !== undefined && maxed,
+    // Alchemist: vials leave a lingering poison pool that keeps ticking
+    // anyone standing in it (not just whoever was there on impact).
+    poisonPool: base.poisonSpread !== undefined && maxed,
+    poisonPoolRadius: 42,
+    poisonPoolDuration: 3.2,
   };
 }
 
@@ -299,8 +332,20 @@ const ENEMY_TYPES = {
     unlockWave: 10, isSpecialBoss: true, armor: 3, shieldOnDuration: 1.6, shieldOffDuration: 2.6,
     desc: "Phases in and out of an invulnerable shield.",
   },
+  swarmcaller: {
+    key: "swarmcaller", name: "Swarmcaller", hp: 1600, speed: 32, reward: 240, radius: 29,
+    color: "#0ea5e9", dark: "#082f49", lifeCost: 6, shape: "swarmcaller", weight: 0,
+    unlockWave: 10, isSpecialBoss: true, summonInterval: 3.2, summonType: "splitling", summonCount: 2,
+    desc: "Summons a pair of minions every few seconds.",
+  },
+  reaper: {
+    key: "reaper", name: "Reaper", hp: 1800, speed: 34, reward: 240, radius: 29,
+    color: "#1e293b", dark: "#020617", lifeCost: 6, shape: "reaper", weight: 0,
+    unlockWave: 10, isSpecialBoss: true, drainRadius: 150, drainRatio: 0.12,
+    desc: "Drains life from any enemy that dies nearby.",
+  },
 };
-const SPECIAL_BOSS_ROTATION = ["warlord", "behemoth", "revenant"];
+const SPECIAL_BOSS_ROTATION = ["warlord", "behemoth", "revenant", "swarmcaller", "reaper"];
 
 function weightedPick(rng, options) {
   const total = options.reduce((s, o) => s + o.weight, 0);

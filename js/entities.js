@@ -21,6 +21,7 @@ class Enemy {
     this.angle = p0.angle;
     this.slowTimer = 0;
     this.slowFactor = 1;
+    this.freezeTimer = 0;
     this.poisonTimer = 0;
     this.poisonDps = 0;
     this.dead = false;
@@ -29,16 +30,31 @@ class Enemy {
     this.wobble = Math.random() * TAU;
     this.healTimer = def.healInterval ? def.healInterval * (0.4 + Math.random() * 0.4) : 0;
     this.wantsHealPulse = false;
+    // A small, fixed perpendicular offset from the path centerline so that
+    // enemies sharing near-identical progress (splitlings, summoned
+    // minions) fan out visually instead of perfectly overlapping.
+    this.laneOffset = (Math.random() - 0.5) * Math.min(16, this.radius * 1.1);
     // Special-boss mechanics (only meaningful for enemy types that define them).
     this.auraMult = 1;
     this.enraged = false;
     this.shielded = !!def.shieldOnDuration;
     this.shieldPhaseTimer = def.shieldOnDuration || 0;
+    this.summonTimer = def.summonInterval || 0;
+    this.wantsSummon = false;
+    this._applyLaneOffset();
   }
 
   get speed() {
+    if (this.freezeTimer > 0) return 0;
     const enrageMult = this.enraged ? this.def.enrageSpeedMult : 1;
     return this.baseSpeed * (this.slowTimer > 0 ? this.slowFactor : 1) * this.auraMult * enrageMult;
+  }
+
+  _applyLaneOffset() {
+    if (!this.laneOffset) return;
+    const perp = this.angle + Math.PI / 2;
+    this.x += Math.cos(perp) * this.laneOffset;
+    this.y += Math.sin(perp) * this.laneOffset;
   }
 
   takeDamage(amount, armorPierce = 0) {
@@ -68,6 +84,13 @@ class Enemy {
     this.slowTimer = Math.max(this.slowTimer, duration);
   }
 
+  // A full, brief halt — used by max-level Cannon (concussive splash) and
+  // max-level Frost (finishing off an already-slowed target). Takes
+  // priority over slow/aura/enrage in the speed getter above.
+  applyFreeze(duration) {
+    this.freezeTimer = Math.max(this.freezeTimer, duration);
+  }
+
   applyPoison(dps, duration) {
     this.poisonDps = Math.max(this.poisonDps, dps);
     this.poisonTimer = Math.max(this.poisonTimer, duration);
@@ -75,10 +98,15 @@ class Enemy {
 
   update(dt) {
     this.wantsHealPulse = false;
+    this.wantsSummon = false;
     if (this.dead || this.reachedEnd) return;
     if (this.slowTimer > 0) {
       this.slowTimer -= dt;
       if (this.slowTimer < 0) this.slowTimer = 0;
+    }
+    if (this.freezeTimer > 0) {
+      this.freezeTimer -= dt;
+      if (this.freezeTimer < 0) this.freezeTimer = 0;
     }
     if (this.poisonTimer > 0) {
       // Poison bypasses armor entirely — ticks straight off current hp.
@@ -109,6 +137,13 @@ class Enemy {
         this.healTimer = this.def.healInterval;
       }
     }
+    if (this.def.summonInterval) {
+      this.summonTimer -= dt;
+      if (this.summonTimer <= 0) {
+        this.wantsSummon = true;
+        this.summonTimer = this.def.summonInterval;
+      }
+    }
     this.progress += this.speed * dt;
     if (this.progress >= this.pathLength) {
       this.progress = this.pathLength;
@@ -118,6 +153,7 @@ class Enemy {
     this.x = p.x;
     this.y = p.y;
     this.angle = p.angle;
+    this._applyLaneOffset();
   }
 }
 
@@ -141,6 +177,7 @@ class Tower {
     this.muzzleFlash = 0;
     this.recoil = 0;
     this.targetMode = "first";
+    this.shotCount = 0;
   }
 
   stats() {
@@ -231,6 +268,15 @@ class Tower {
   fire(game, stats) {
     this.muzzleFlash = 0.08;
     this.recoil = 1;
+    this.shotCount++;
+
+    // Sniper "Kill Shot" ultimate: every Nth shot at max level is a
+    // guaranteed critical hit, applied as a one-off stat override so the
+    // base stats() object (and the sidebar display) stay untouched.
+    if (stats.killShotEvery > 0 && this.shotCount % stats.killShotEvery === 0) {
+      stats = Object.assign({}, stats, { damage: stats.damage * stats.killShotMult, isKillShot: true });
+    }
+
     SFX.shoot(this.def.projectile === "lightning" ? "tesla" : this.type);
 
     if (this.type === "tesla") {
@@ -268,6 +314,17 @@ class Projectile {
     this.poisonDuration = stats.poisonDuration;
     this.poisonSpread = stats.poisonSpread || 0;
     this.armorPierce = stats.armorPierce || 0;
+    // Level-5-exclusive ultimates.
+    this.pierce = !!stats.pierce;
+    this.concussive = !!stats.concussive;
+    this.concussiveStun = stats.concussiveStun || 0;
+    this.deepFreeze = !!stats.deepFreeze;
+    this.deepFreezeDuration = stats.deepFreezeDuration || 0;
+    this.overcharged = !!stats.overcharged;
+    this.poisonPool = !!stats.poisonPool;
+    this.poisonPoolRadius = stats.poisonPoolRadius || 0;
+    this.poisonPoolDuration = stats.poisonPoolDuration || 0;
+    this.isKillShot = !!stats.isKillShot;
     this.angle = Math.atan2(target.y - tower.y, target.x - tower.x);
     this.dead = false;
     this.trail = [];
@@ -303,9 +360,33 @@ class Projectile {
 
   hit(game) {
     if (!this.target.dead) {
+      // Frost "Deep Freeze": if this target is already chilled from a prior
+      // hit, this shot finishes the job and locks it in place briefly.
+      const alreadySlowed = this.deepFreeze && this.target.slowTimer > 0;
       game.damageEnemy(this.target, this.damage, this, this.armorPierce);
       if (this.slowFactor) this.target.applySlow(this.slowFactor, this.slowDuration);
+      if (alreadySlowed) this.target.applyFreeze(this.deepFreezeDuration);
       if (this.poisonDps) this.target.applyPoison(this.poisonDps, this.poisonDuration);
+    }
+    // Archer "Piercing Shot": the arrow punches through and keeps going,
+    // striking whoever is standing just beyond the impact point.
+    if (this.pierce) {
+      const fx = this.x + Math.cos(this.angle) * 60;
+      const fy = this.y + Math.sin(this.angle) * 60;
+      let best = null;
+      let bestD = 40;
+      for (const e of game.enemies) {
+        if (e === this.target || e.dead || e.reachedEnd) continue;
+        const d = dist(fx, fy, e.x, e.y);
+        if (d < bestD) {
+          bestD = d;
+          best = e;
+        }
+      }
+      if (best) {
+        game.damageEnemy(best, this.damage * 0.6, this, this.armorPierce);
+        game.spawnHitParticles(best.x, best.y, this.def.color);
+      }
     }
     if (this.splash) {
       for (const e of game.enemies) {
@@ -313,11 +394,14 @@ class Projectile {
         const d = dist(this.x, this.y, e.x, e.y);
         if (d <= this.splash) {
           game.damageEnemy(e, this.damage * this.splashFalloff, this);
+          // Cannon "Concussion Blast": secondary targets caught in the blast
+          // are fully halted for a moment.
+          if (this.concussive) e.applyFreeze(this.concussiveStun);
         }
       }
       game.spawnExplosion(this.x, this.y, this.splash, this.def.dark);
     } else {
-      game.spawnHitParticles(this.x, this.y, this.def.color);
+      game.spawnHitParticles(this.x, this.y, this.def.color, this.isKillShot);
     }
     if (this.poisonSpread) {
       for (const e of game.enemies) {
@@ -329,6 +413,44 @@ class Projectile {
       }
       game.spawnPoisonCloud(this.x, this.y, this.poisonSpread);
     }
+    // Alchemist "Toxic Bloom": leaves a lingering pool that keeps poisoning
+    // anyone standing in it, not just whoever was caught at impact.
+    if (this.poisonPool) {
+      game.spawnPoisonPool(this.x, this.y, this.poisonPoolRadius, this.poisonDps, this.poisonDuration);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Poison pool — a lingering ground effect left by max-level Alchemist towers.
+// Keeps reapplying poison to anyone standing inside it until it expires.
+// ---------------------------------------------------------------------------
+class PoisonPool {
+  constructor(x, y, radius, dps, poisonDuration) {
+    this.x = x;
+    this.y = y;
+    this.radius = radius;
+    this.dps = dps;
+    this.poisonDuration = poisonDuration;
+    this.life = 3.2;
+    this.maxLife = 3.2;
+    this.tickTimer = 0;
+  }
+  update(dt, game) {
+    this.life -= dt;
+    this.tickTimer -= dt;
+    if (this.tickTimer <= 0) {
+      this.tickTimer = 0.45;
+      for (const e of game.enemies) {
+        if (e.dead || e.reachedEnd) continue;
+        if (dist(this.x, this.y, e.x, e.y) <= this.radius) {
+          e.applyPoison(this.dps * 0.6, this.poisonDuration);
+        }
+      }
+    }
+  }
+  get dead() {
+    return this.life <= 0;
   }
 }
 
